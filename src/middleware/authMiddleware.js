@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { getDb } from '../db/drizzle.js';
 import { users } from '../models/user.js';
+import { company_users } from '../models/team.js';
 import { eq } from 'drizzle-orm';
 
 /**
@@ -37,6 +38,53 @@ export const verifyToken = async (req, res, next) => {
 
     // Fetch user from DB using Drizzle
     const db = getDb();
+
+    if (decoded.accountType === 'company_user') {
+      const [member] = await db
+        .select({
+          id: company_users.id,
+          company_id: company_users.company_id,
+          user_id: company_users.user_id,
+          name: company_users.name,
+          email: company_users.email,
+          role: company_users.role,
+          status: company_users.status,
+          created_at: company_users.created_at,
+          updated_at: company_users.updated_at,
+        })
+        .from(company_users)
+        .where(eq(company_users.id, decoded.id))
+        .limit(1);
+
+      if (!member) {
+        return res.status(401).json({
+          success: false,
+          error: 'The company member belonging to this token no longer exists.',
+        });
+      }
+
+      if (member.status === 'disabled') {
+        return res.status(403).json({
+          success: false,
+          error: 'Your company member account has been disabled.',
+        });
+      }
+
+      req.user = {
+        id: member.id,
+        company_id: member.company_id,
+        user_id: member.user_id,
+        name: member.name || member.email.split('@')[0],
+        email: member.email,
+        role: member.role,
+        accountType: 'company_user',
+        is_active: member.status === 'active',
+        created_at: member.created_at,
+        updated_at: member.updated_at,
+      };
+      return next();
+    }
+
     const [user] = await db
       .select({
         id: users.id,
@@ -67,7 +115,7 @@ export const verifyToken = async (req, res, next) => {
     }
 
     // Attach user to request object
-    req.user = user;
+    req.user = { ...user, accountType: 'user' };
     next();
   } catch (err) {
     next(err);

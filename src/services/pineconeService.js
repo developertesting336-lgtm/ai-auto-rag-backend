@@ -159,14 +159,15 @@ export const deleteCompanyVectors = async (companyId) => {
 
 /**
  * Query Pinecone for top-K policy chunks matching a query vector
- * Strictly scoped to the specified companyId
+ * Strictly scoped to the specified companyId (and optional policyId)
  * @param {Object} params
  * @param {string} params.companyId
  * @param {number[]} params.queryVector
  * @param {number} [params.topK=4]
+ * @param {string} [params.policyId]
  * @returns {Promise<Array<{ text: string, title: string, file_name: string, score: number, policy_id: string }>>}
  */
-export const querySimilarPolicyChunks = async ({ companyId, queryVector, topK = 4 }) => {
+export const querySimilarPolicyChunks = async ({ companyId, queryVector, topK = 4, policyId = null }) => {
   const index = getPineconeIndex();
 
   if (!index) {
@@ -174,12 +175,17 @@ export const querySimilarPolicyChunks = async ({ companyId, queryVector, topK = 
   }
 
   try {
+    const filter = {
+      company_id: { $eq: companyId },
+    };
+    if (policyId) {
+      filter.policy_id = { $eq: policyId };
+    }
+
     const response = await index.query({
       vector: queryVector,
       topK,
-      filter: {
-        company_id: { $eq: companyId },
-      },
+      filter,
       includeMetadata: true,
     });
 
@@ -196,6 +202,33 @@ export const querySimilarPolicyChunks = async ({ companyId, queryVector, topK = 
     return matches;
   } catch (err) {
     console.error('[Pinecone Query] Error searching vectors:', err.message);
+    return [];
+  }
+};
+
+/**
+ * Fetch chunk texts from Pinecone by policyId and chunkCount
+ * @param {string} policyId
+ * @param {number} [chunkCount=20]
+ * @returns {Promise<string[]>}
+ */
+export const fetchPolicyChunksFromPinecone = async (policyId, chunkCount = 20) => {
+  const index = getPineconeIndex();
+  if (!index) return [];
+
+  try {
+    const ids = Array.from({ length: Math.min(chunkCount || 20, 50) }, (_, i) => `${policyId}_c${i}`);
+    const res = await index.fetch(ids);
+    const records = res.records || {};
+    const texts = [];
+    for (const id of ids) {
+      if (records[id]?.metadata?.text) {
+        texts.push(records[id].metadata.text);
+      }
+    }
+    return texts;
+  } catch (err) {
+    console.warn('[Pinecone Fetch Chunks Note]', err.message);
     return [];
   }
 };

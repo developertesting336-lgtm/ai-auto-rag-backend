@@ -90,20 +90,34 @@ export const createCampaign = async (req, res, next) => {
     const baseUrl = getBaseUrl(req);
     const token = generateCampaignWebhookToken();
 
-    // Look up AI model details if provided
-    let modelName = 'gemini-3.1-flash-lite';
+    // Look up AI model details if provided or fallback to user's active model
+    let modelName = 'default';
     let modelProvider = 'gemini';
+    let resolvedModelId = ai_model_id;
 
-    if (ai_model_id) {
+    if (resolvedModelId) {
       const [foundModel] = await db
         .select()
         .from(ai_models)
-        .where(and(eq(ai_models.id, ai_model_id), eq(ai_models.user_id, req.user.id)))
+        .where(and(eq(ai_models.id, resolvedModelId), eq(ai_models.user_id, req.user.id)))
         .limit(1);
 
       if (foundModel) {
-        modelName = foundModel.model_name;
+        modelName = foundModel.name || foundModel.model_name;
         modelProvider = foundModel.provider;
+      }
+    } else {
+      const [userActiveModel] = await db
+        .select()
+        .from(ai_models)
+        .where(and(eq(ai_models.user_id, req.user.id), eq(ai_models.is_active, true)))
+        .orderBy(desc(ai_models.created_at))
+        .limit(1);
+
+      if (userActiveModel) {
+        resolvedModelId = userActiveModel.id;
+        modelName = userActiveModel.name || userActiveModel.model_name;
+        modelProvider = userActiveModel.provider;
       }
     }
 
@@ -122,7 +136,7 @@ export const createCampaign = async (req, res, next) => {
         unipile_key_hint: unipileKeyHint,
         unipile_account_id: unipile_account_id ? unipile_account_id.trim() : null,
         unipile_dsn: unipile_dsn ? unipile_dsn.trim() : null,
-        ai_model_id: ai_model_id || null,
+        ai_model_id: resolvedModelId || null,
         ai_model_name: modelName,
         ai_provider: modelProvider,
         ai_prompt: ai_prompt.trim(),
@@ -255,7 +269,7 @@ export const updateCampaign = async (req, res, next) => {
 
       if (foundModel) {
         updates.ai_model_id = foundModel.id;
-        updates.ai_model_name = foundModel.model_name;
+        updates.ai_model_name = foundModel.name || foundModel.model_name;
         updates.ai_provider = foundModel.provider;
       }
     }

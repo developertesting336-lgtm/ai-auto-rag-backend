@@ -2,7 +2,8 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getDb } from '../db/drizzle.js';
 import { users } from '../models/user.js';
-import { eq, sql } from 'drizzle-orm';
+import { company_users } from '../models/team.js';
+import { eq, sql, desc } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -15,6 +16,8 @@ const generateToken = (user) => {
       id: user.id,
       email: user.email,
       role: user.role,
+      accountType: user.accountType || 'user',
+      ...(user.company_id ? { company_id: user.company_id } : {}),
     },
     secret,
     { expiresIn }
@@ -98,41 +101,89 @@ export const login = async (req, res, next) => {
       .from(users)
       .where(sql`LOWER(${users.email}) = LOWER(${email.trim()})`);
 
-    if (!user) {
+    if (user) {
+      if (!user.is_active) {
+        return res.status(403).json({ success: false, error: 'Your account has been deactivated.' });
+      }
+
+      if (!user.password_hash) {
+        return res.status(401).json({ success: false, error: 'No password set for this account.' });
+      }
+
+      const isMatch = await bcrypt.compare(password, user.password_hash);
+      if (!isMatch) {
+        return res.status(401).json({ success: false, error: 'Invalid email or password credentials.' });
+      }
+
+      const userSafe = {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        accountType: 'user',
+        avatar_url: user.avatar_url,
+        is_active: user.is_active,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
+      };
+
+      const token = generateToken(userSafe);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Login successful.',
+        token,
+        user: userSafe,
+      });
+    }
+
+    // Fallback: Check company_users table for company members created with email + password
+    const companyMembers = await db
+      .select()
+      .from(company_users)
+      .where(sql`LOWER(${company_users.email}) = LOWER(${email.trim()})`)
+      .orderBy(desc(company_users.created_at));
+
+    if (!companyMembers || companyMembers.length === 0) {
       return res.status(401).json({ success: false, error: 'Invalid email or password credentials.' });
     }
 
-    if (!user.is_active) {
-      return res.status(403).json({ success: false, error: 'Your account has been deactivated.' });
+    // Find matching active member credentials
+    let matchedMember = null;
+    for (const m of companyMembers) {
+      if (m.password_hash && (await bcrypt.compare(password, m.password_hash))) {
+        matchedMember = m;
+        break;
+      }
     }
 
-    if (!user.password_hash) {
-      return res.status(401).json({ success: false, error: 'No password set for this account.' });
-    }
-
-    const isMatch = await bcrypt.compare(password, user.password_hash);
-    if (!isMatch) {
+    if (!matchedMember) {
       return res.status(401).json({ success: false, error: 'Invalid email or password credentials.' });
     }
 
-    const userSafe = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      avatar_url: user.avatar_url,
-      is_active: user.is_active,
-      created_at: user.created_at,
-      updated_at: user.updated_at,
+    if (matchedMember.status === 'disabled') {
+      return res.status(403).json({ success: false, error: 'Your company member account has been disabled.' });
+    }
+
+    const memberSafe = {
+      id: matchedMember.id,
+      name: matchedMember.name || matchedMember.email.split('@')[0],
+      email: matchedMember.email,
+      role: matchedMember.role,
+      accountType: 'company_user',
+      company_id: matchedMember.company_id,
+      is_active: matchedMember.status === 'active',
+      created_at: matchedMember.created_at,
+      updated_at: matchedMember.updated_at,
     };
 
-    const token = generateToken(userSafe);
+    const token = generateToken(memberSafe);
 
     return res.status(200).json({
       success: true,
       message: 'Login successful.',
       token,
-      user: userSafe,
+      user: memberSafe,
     });
   } catch (err) {
     next(err);

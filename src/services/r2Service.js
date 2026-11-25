@@ -3,6 +3,7 @@ import crypto from 'crypto';
 let S3Client = null;
 let PutObjectCommand = null;
 let DeleteObjectCommand = null;
+let GetObjectCommand = null;
 
 // Dynamically import @aws-sdk/client-s3 to allow graceful handling if npm install is pending
 try {
@@ -10,6 +11,7 @@ try {
   S3Client = awsS3.S3Client;
   PutObjectCommand = awsS3.PutObjectCommand;
   DeleteObjectCommand = awsS3.DeleteObjectCommand;
+  GetObjectCommand = awsS3.GetObjectCommand;
 } catch (err) {
   console.warn('\x1b[33m[R2 Storage] @aws-sdk/client-s3 not loaded yet. Run "npm install" in backend directory.\x1b[0m');
 }
@@ -102,6 +104,32 @@ export const deleteFileFromR2 = async (key) => {
   } catch (err) {
     console.error('[R2 Storage] Error deleting file:', err.message);
     return false;
+  }
+};
+
+/**
+ * Download a file buffer directly from Cloudflare R2
+ * @param {string} key - R2 Object key
+ * @returns {Promise<Buffer|null>}
+ */
+export const downloadFileFromR2 = async (key) => {
+  const client = getR2Client();
+  const bucket = process.env.R2_BUCKET_NAME || 'chat-easy';
+
+  if (!client || !GetObjectCommand || !key) return null;
+
+  try {
+    const command = new GetObjectCommand({
+      Bucket: bucket,
+      Key: key,
+    });
+    const response = await client.send(command);
+    if (!response.Body) return null;
+    const byteArray = await response.Body.transformToByteArray();
+    return Buffer.from(byteArray);
+  } catch (err) {
+    console.error('[R2 Storage] Error downloading file:', err.message);
+    return null;
   }
 };
 

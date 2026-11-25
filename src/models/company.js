@@ -48,6 +48,7 @@ export const company_policies = pgTable(
     chunk_count: integer('chunk_count').default(0),
     pinecone_file_id: varchar('pinecone_file_id', { length: 255 }),
     status: varchar('status', { length: 50 }).default('uploaded').notNull(),
+    content: text('content'),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },

@@ -11,6 +11,8 @@ export const serveChatbotWidget = (req, res) => {
   const currentScript = document.currentScript || Array.from(document.querySelectorAll('script')).pop();
   const apiKey = currentScript ? currentScript.getAttribute('data-api-key') : '';
   const companyAttr = currentScript ? (currentScript.getAttribute('data-company') || '') : '';
+  const policyAttr = currentScript ? (currentScript.getAttribute('data-policy') || '') : '';
+  const policyIdAttr = currentScript ? (currentScript.getAttribute('data-policy-id') || '') : '';
   const apiEndpoint = currentScript ? (currentScript.getAttribute('data-api-endpoint') || '${apiUrl}') : '${apiUrl}';
 
   if (!apiKey) {
@@ -18,11 +20,17 @@ export const serveChatbotWidget = (req, res) => {
     return;
   }
 
-  const initialTitle = companyAttr ? companyAttr + ' AI Assistant' : 'AI Support Assistant';
-  const initialSub = companyAttr ? 'Official ' + companyAttr + ' Knowledge Base' : 'Answers powered by verified company policies';
-  const initialGreeting = companyAttr 
-    ? 'Hello! How can I assist you with ' + companyAttr + '\\'s policies, services, or questions today?'
-    : 'Hello! How can I assist you with our company policies or services today?';
+  const initialTitle = policyAttr
+    ? (companyAttr ? companyAttr + ' - ' : '') + policyAttr + ' Assistant'
+    : (companyAttr ? companyAttr + ' AI Assistant' : 'AI Support Assistant');
+  const initialSub = policyAttr
+    ? 'Verified ' + policyAttr + ' Knowledge Base'
+    : (companyAttr ? 'Official ' + companyAttr + ' Knowledge Base' : 'Answers powered by verified company policies');
+  const initialGreeting = policyAttr
+    ? 'Hello! How can I assist you with ' + (companyAttr ? companyAttr + '\\'s ' : 'our ') + policyAttr + ' today?'
+    : (companyAttr 
+        ? 'Hello! How can I assist you with ' + companyAttr + '\\'s policies, services, or questions today?'
+        : 'Hello! How can I assist you with our company policies or services today?');
 
   // Create isolated container
   const container = document.createElement('div');
@@ -229,13 +237,18 @@ export const serveChatbotWidget = (req, res) => {
     messages.scrollTop = messages.scrollHeight;
 
     try {
+      const payload = { message: query };
+      if (policyIdAttr) {
+        payload.policy_id = policyIdAttr;
+      }
+
       const res = await fetch(apiEndpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': apiKey,
         },
-        body: JSON.stringify({ message: query }),
+        body: JSON.stringify(payload),
       });
 
       const data = await res.json();

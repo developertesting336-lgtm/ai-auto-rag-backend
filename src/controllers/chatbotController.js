@@ -22,7 +22,8 @@ export const queryChatbot = async (req, res, next) => {
       req.query.api_key ||
       req.body.api_key;
 
-    const { message, history = [] } = req.body;
+    const { message, history = [], policy_id } = req.body;
+    const requestedPolicyId = policy_id || req.query.policy_id || req.headers['x-policy-id'];
 
     if (!apiKey) {
       return res.status(401).json({
@@ -96,11 +97,18 @@ export const queryChatbot = async (req, res, next) => {
 
     // 2. Check if company has any policy documents in database
     const existingPolicies = await db
-      .select({ id: company_policies.id, title: company_policies.title })
+      .select({ id: company_policies.id, title: company_policies.title, file_name: company_policies.file_name })
       .from(company_policies)
       .where(eq(company_policies.company_id, company.id));
 
     const policyCount = existingPolicies.length;
+
+    let targetPolicy = null;
+    if (requestedPolicyId) {
+      targetPolicy = existingPolicies.find(
+        (p) => p.id === requestedPolicyId || p.title.toLowerCase() === String(requestedPolicyId).toLowerCase()
+      );
+    }
 
     // 3. Resolve LLM API Key (Checks active AI Models hub first, then legacy api_keys)
     let activeKey = null;
@@ -164,7 +172,8 @@ export const queryChatbot = async (req, res, next) => {
           matches = await querySimilarPolicyChunks({
             companyId: company.id,
             queryVector,
-            topK: 4,
+            topK: targetPolicy ? 5 : 6,
+            policyId: targetPolicy ? targetPolicy.id : null,
           });
         }
       } catch (embErr) {
@@ -176,7 +185,17 @@ export const queryChatbot = async (req, res, next) => {
     let contextText = '';
     let policyStatusNotice = '';
 
-    if (policyCount === 0) {
+    if (targetPolicy) {
+      if (matches.length === 0) {
+        contextText = `No relevant sections found in "${company.name}"'s "${targetPolicy.title}" (${targetPolicy.file_name}) policy document for this question.`;
+        policyStatusNotice = `IMPORTANT: The user is specifically asking about "${company.name}"'s "${targetPolicy.title}" policy document. No matching clauses or answers were found in this document. Politely inform them that this specific information is not contained in the "${targetPolicy.title}" document.`;
+      } else {
+        contextText = matches
+          .map((m, idx) => `[Source ${idx + 1}: ${m.title || targetPolicy.title}]\n${m.text}`)
+          .join('\n\n---\n\n');
+        policyStatusNotice = `You are strictly answering based on "${company.name}"'s "${targetPolicy.title}" policy document. Base your response authoritatively and concisely on the provided policy documentation above.`;
+      }
+    } else if (policyCount === 0) {
       contextText = `No policy documents or handbooks have been uploaded for "${company.name}" yet.`;
       policyStatusNotice = `IMPORTANT: "${company.name}" currently has 0 policy documents in its knowledge base.
 - If the user asks about any internal policy (leaves, hours, refunds, rules, security, etc.), politely inform them that no policy documents have been uploaded to the knowledge base yet and advise them to upload policy documents in the dashboard or contact support.
@@ -194,7 +213,19 @@ export const queryChatbot = async (req, res, next) => {
       policyStatusNotice = `Base your response authoritatively and concisely on the provided policy documentation above.`;
     }
 
-    const systemPrompt = `You are the official AI representative and customer support assistant for "${company.name}".
+    const systemPrompt = targetPolicy
+      ? `You are the official AI representative and support assistant for "${company.name}", specializing specifically in the "${targetPolicy.title}" policy document.
+Your job is to assist users accurately, politely, and authoritatively based exclusively on the verified "${targetPolicy.title}" documentation.
+
+Guidelines:
+1. Maintain a professional, helpful, and courteous tone.
+2. ${policyStatusNotice}
+3. Never invent internal facts, numbers, or rules not present in the context.
+
+--- OFFICIAL POLICY CONTEXT (${targetPolicy.title}) ---
+${contextText}
+--- END CONTEXT ---`
+      : `You are the official AI representative and customer support assistant for "${company.name}".
 Your job is to assist users accurately, politely, and authoritatively based on the company's verified policy documents.
 
 Guidelines:
@@ -299,6 +330,8 @@ ${contextText}
     return res.status(200).json({
       success: true,
       company: company.name,
+      policy: targetPolicy?.title || null,
+      policy_id: targetPolicy?.id || null,
       response: answer,
       sources: matches.map((m) => ({ title: m.title, file_name: m.file_name, score: m.score })),
       durationMs,

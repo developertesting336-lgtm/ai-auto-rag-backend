@@ -105,6 +105,7 @@ export const initDb = async () => {
     await query(`ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS r2_url TEXT;`);
     await query(`ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS r2_key TEXT;`);
     await query(`ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS chunk_count INTEGER DEFAULT 0;`);
+    await query(`ALTER TABLE company_policies ADD COLUMN IF NOT EXISTS content TEXT;`);
     await query(`CREATE INDEX IF NOT EXISTS idx_company_policies_company_id ON company_policies(company_id);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_company_policies_user_id ON company_policies(user_id);`);
 
@@ -336,6 +337,56 @@ export const initDb = async () => {
     await query(`CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON user_notifications(user_id);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON user_notifications(created_at DESC);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_notifications_is_read ON user_notifications(is_read);`);
+
+    // 11. Company Users Table (Company-scoped RBAC members: owner, admin, employee)
+    await query(`
+      CREATE TABLE IF NOT EXISTS company_users (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        name VARCHAR(255),
+        email VARCHAR(255) NOT NULL,
+        password_hash VARCHAR(255) NOT NULL,
+        role VARCHAR(50) NOT NULL DEFAULT 'employee' CHECK (role IN ('owner', 'admin', 'employee')),
+        status VARCHAR(50) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'invited', 'disabled')),
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_company_users_company_id ON company_users(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_company_users_user_id ON company_users(user_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_company_users_email ON company_users(email);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_company_users_role ON company_users(role);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_company_users_company_email_unique ON company_users(company_id, LOWER(email));`);
+
+    // 12. Teams Table
+    await query(`
+      CREATE TABLE IF NOT EXISTS teams (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        description TEXT,
+        created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_teams_company_id ON teams(company_id);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_teams_company_name_unique ON teams(company_id, LOWER(name));`);
+
+    // 13. Team Members Assignment Table
+    await query(`
+      CREATE TABLE IF NOT EXISTS team_members (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+        company_user_id UUID NOT NULL REFERENCES company_users(id) ON DELETE CASCADE,
+        role_in_team VARCHAR(50) NOT NULL DEFAULT 'member',
+        assigned_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_members_team_id ON team_members(team_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_members_company_user_id ON team_members(company_user_id);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_unique_pair ON team_members(team_id, company_user_id);`);
 
     // 11. Trigger function for updated_at
     await query(`

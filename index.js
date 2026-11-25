@@ -10,6 +10,9 @@ import apiRoutes from './src/routes/index.js';
 const app = express();
 const PORT = process.env.PORT || 8000;
 
+// Trust reverse proxy headers (e.g. Vercel / Nginx) for accurate client IP rate limiting
+app.set('trust proxy', 1);
+
 // Enable CORS
 app.use(cors());
 

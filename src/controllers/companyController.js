@@ -1,13 +1,15 @@
 import crypto from 'crypto';
 import { getDb } from '../db/drizzle.js';
 import { companies, company_policies } from '../models/company.js';
+import { company_users } from '../models/team.js';
+import { users } from '../models/user.js';
 import { api_keys } from '../models/apiKey.js';
 import { ai_models } from '../models/aiModel.js';
 import { decryptKey } from '../utils/crypto.js';
-import { eq, and, desc } from 'drizzle-orm';
-import { uploadFileToR2, deleteFileFromR2 } from '../services/r2Service.js';
+import { eq, and, desc, or, sql } from 'drizzle-orm';
+import { uploadFileToR2, deleteFileFromR2, downloadFileFromR2 } from '../services/r2Service.js';
 import { extractTextFromPdf, chunkText, generateEmbeddings } from '../services/embeddingService.js';
-import { upsertPolicyVectors, deletePolicyVectors, deleteCompanyVectors } from '../services/pineconeService.js';
+import { upsertPolicyVectors, deletePolicyVectors, deleteCompanyVectors, fetchPolicyChunksFromPinecone } from '../services/pineconeService.js';
 
 /**
  * Company & Policy Document Controller
@@ -15,13 +17,54 @@ import { upsertPolicyVectors, deletePolicyVectors, deleteCompanyVectors } from '
 export const getMyCompany = async (req, res, next) => {
   try {
     const db = getDb();
+    let userCompanies = [];
 
-    // Fetch all companies owned by this user
-    let userCompanies = await db
-      .select()
-      .from(companies)
-      .where(eq(companies.user_id, req.user.id))
-      .orderBy(desc(companies.created_at));
+    if (req.user.accountType === 'company_user') {
+      const [memberCompany] = await db
+        .select()
+        .from(companies)
+        .where(eq(companies.id, req.user.company_id))
+        .limit(1);
+
+      if (memberCompany) {
+        userCompanies = [{ ...memberCompany, myRole: req.user.role }];
+      }
+    } else {
+      // Fetch all companies owned by this user
+      const owned = await db
+        .select()
+        .from(companies)
+        .where(eq(companies.user_id, req.user.id))
+        .orderBy(desc(companies.created_at));
+
+      userCompanies = owned.map((c) => ({ ...c, myRole: 'owner' }));
+
+      // Also include any companies where the user is an active member in company_users
+      const memberships = await db
+        .select({
+          company: companies,
+          role: company_users.role,
+        })
+        .from(company_users)
+        .innerJoin(companies, eq(company_users.company_id, companies.id))
+        .where(
+          and(
+            or(
+              eq(company_users.user_id, req.user.id),
+              sql`LOWER(${company_users.email}) = LOWER(${req.user.email})`
+            ),
+            eq(company_users.status, 'active')
+          )
+        );
+
+      const seenIds = new Set(userCompanies.map((c) => c.id));
+      for (const m of memberships) {
+        if (!seenIds.has(m.company.id)) {
+          seenIds.add(m.company.id);
+          userCompanies.push({ ...m.company, myRole: m.role });
+        }
+      }
+    }
 
     // Ensure all have API keys
     for (let i = 0; i < userCompanies.length; i++) {
@@ -32,7 +75,7 @@ export const getMyCompany = async (req, res, next) => {
           .set({ api_key: apiKey })
           .where(eq(companies.id, userCompanies[i].id))
           .returning();
-        userCompanies[i] = updated;
+        userCompanies[i] = { ...updated, myRole: userCompanies[i].myRole };
       }
     }
 
@@ -50,6 +93,13 @@ export const getMyCompany = async (req, res, next) => {
 
 export const createCompany = async (req, res, next) => {
   try {
+    if (req.user.accountType === 'company_user') {
+      return res.status(403).json({
+        success: false,
+        error: 'Company member accounts cannot create new companies.',
+      });
+    }
+
     const { name, description = '', industry = '', website = '' } = req.body;
     const db = getDb();
 
@@ -71,10 +121,31 @@ export const createCompany = async (req, res, next) => {
       })
       .returning();
 
+    // Register the creator as 'owner' in company_users
+    try {
+      const [ownerUser] = await db
+        .select({ password_hash: users.password_hash })
+        .from(users)
+        .where(eq(users.id, req.user.id))
+        .limit(1);
+
+      await db.insert(company_users).values({
+        company_id: newCompany.id,
+        user_id: req.user.id,
+        name: req.user.name,
+        email: req.user.email,
+        password_hash: ownerUser?.password_hash || 'OWNER_MANAGED',
+        role: 'owner',
+        status: 'active',
+      });
+    } catch (syncErr) {
+      console.warn('[createCompany] Could not sync owner into company_users:', syncErr.message);
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Company created successfully.',
-      company: newCompany,
+      company: { ...newCompany, myRole: 'owner' },
     });
   } catch (err) {
     next(err);
@@ -170,11 +241,12 @@ export const uploadPolicy = async (req, res, next) => {
     let status = 'uploaded';
     let chunkCount = 0;
     let embErrorMessage = null;
+    let rawText = '';
     const policyId = crypto.randomUUID();
 
     if (fileBuffer) {
       try {
-        const rawText = await extractTextFromPdf(fileBuffer);
+        rawText = await extractTextFromPdf(fileBuffer);
         chunks = chunkText(rawText);
         chunkCount = chunks.length;
 
@@ -259,6 +331,7 @@ export const uploadPolicy = async (req, res, next) => {
         chunk_count: chunkCount,
         pinecone_file_id: status === 'indexed' ? `pinecone_${policyId}` : null,
         status,
+        content: rawText || null,
       })
       .returning();
 
@@ -383,6 +456,70 @@ export const deleteCompany = async (req, res, next) => {
   }
 };
 
+export const getPolicyContent = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const db = getDb();
+
+    const [policy] = await db
+      .select()
+      .from(company_policies)
+      .where(and(eq(company_policies.id, id), eq(company_policies.user_id, req.user.id)))
+      .limit(1);
+
+    if (!policy) {
+      return res.status(404).json({ success: false, error: 'Policy not found.' });
+    }
+
+    let content = policy.content;
+
+    // If content is not yet cached in DB but R2 file exists, attempt to extract and persist
+    if (!content && policy.r2_key) {
+      try {
+        const fileBuf = await downloadFileFromR2(policy.r2_key);
+        if (fileBuf) {
+          content = await extractTextFromPdf(fileBuf);
+          if (content) {
+            await db
+              .update(company_policies)
+              .set({ content, updated_at: new Date() })
+              .where(eq(company_policies.id, id));
+          }
+        }
+      } catch (extractErr) {
+        console.warn(`[getPolicyContent] Failed to extract from R2: ${extractErr.message}`);
+      }
+    }
+
+    // Fallback: If content still null, reconstruct from Pinecone vector chunk metadata
+    if (!content && policy.chunk_count > 0) {
+      try {
+        const chunkTexts = await fetchPolicyChunksFromPinecone(policy.id, policy.chunk_count);
+        if (chunkTexts && chunkTexts.length > 0) {
+          content = chunkTexts.join('\n\n---\n\n');
+          await db
+            .update(company_policies)
+            .set({ content, updated_at: new Date() })
+            .where(eq(company_policies.id, id));
+        }
+      } catch (pineErr) {
+        console.warn(`[getPolicyContent] Failed to reconstruct from Pinecone: ${pineErr.message}`);
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      policy: {
+        ...policy,
+        content: content || null,
+      },
+      content: content || null,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getMyCompany,
   createCompany,
@@ -390,5 +527,6 @@ export default {
   deleteCompany,
   uploadPolicy,
   getPolicies,
+  getPolicyContent,
   deletePolicy,
 };
