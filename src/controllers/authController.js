@@ -1,15 +1,21 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getDb } from '../db/drizzle.js';
 import { users } from '../models/user.js';
 import { company_users } from '../models/team.js';
-import { eq, sql, desc } from 'drizzle-orm';
+import { refresh_tokens } from '../models/refreshToken.js';
+import { eq, sql, desc, and, or, isNull, lt } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ACCESS_TOKEN_EXPIRES_IN = process.env.JWT_ACCESS_EXPIRES_IN || '15m';
+const REFRESH_TOKEN_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days sliding window
+const MAX_SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000; // 30 days absolute max per family
+const ROTATION_GRACE_PERIOD_MS = 20 * 1000; // 20s grace period for concurrent refresh race
+const REFRESH_COOKIE_NAME = 'af_refresh_token';
 
-const generateToken = (user) => {
-  const secret = process.env.JWT_SECRET || 'supersecret_jwt_key_ai_automation_sas_2026';
-  const expiresIn = process.env.JWT_EXPIRES_IN || '7d';
+const generateAccessToken = (user) => {
+  const secret = process.env.JWT_SECRET;
 
   return jwt.sign(
     {
@@ -20,9 +26,128 @@ const generateToken = (user) => {
       ...(user.company_id ? { company_id: user.company_id } : {}),
     },
     secret,
-    { expiresIn }
+    { expiresIn: ACCESS_TOKEN_EXPIRES_IN }
   );
 };
+
+function hashRefreshToken(rawToken) {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    out[key] = val;
+  }
+  return out;
+}
+
+function isSecureRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').toLowerCase();
+  return Boolean(req.secure || proto === 'https');
+}
+
+function setRefreshCookie(res, req, rawRefreshToken) {
+  const secure = isSecureRequest(req);
+  res.cookie(REFRESH_COOKIE_NAME, rawRefreshToken, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    path: '/',
+    maxAge: REFRESH_TOKEN_TTL_MS,
+  });
+}
+
+function clearRefreshCookie(res, req) {
+  const secure = isSecureRequest(req);
+  res.clearCookie(REFRESH_COOKIE_NAME, {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? 'none' : 'lax',
+    path: '/',
+  });
+}
+
+async function issueSessionTokens(
+  db,
+  user,
+  req,
+  res,
+  existingFamilyId = null,
+  existingFamilyCreatedAt = null
+) {
+  const accessToken = generateAccessToken(user);
+  const rawRefreshToken = crypto.randomBytes(48).toString('hex');
+  const tokenHash = hashRefreshToken(rawRefreshToken);
+  const familyId = existingFamilyId || crypto.randomUUID();
+  const familyCreatedAt = existingFamilyCreatedAt ? new Date(existingFamilyCreatedAt) : new Date();
+  const absoluteMaxExpiresAt = familyCreatedAt.getTime() + MAX_SESSION_LIFETIME_MS;
+  const slidingExpiresAt = Date.now() + REFRESH_TOKEN_TTL_MS;
+  const expiresAt = new Date(Math.min(slidingExpiresAt, absoluteMaxExpiresAt));
+
+  const forwarded = req.headers['x-forwarded-for'];
+  const ipAddress =
+    typeof forwarded === 'string' && forwarded.length > 0
+      ? forwarded.split(',')[0].trim()
+      : req.ip || req.socket?.remoteAddress || null;
+
+  await db.insert(refresh_tokens).values({
+    user_id: user.id,
+    account_type: user.accountType || 'user',
+    company_id: user.company_id || null,
+    token_hash: tokenHash,
+    family_id: familyId,
+    family_created_at: familyCreatedAt,
+    expires_at: expiresAt,
+    ip_address: ipAddress,
+    user_agent: req.headers['user-agent'] || null,
+  });
+
+  setRefreshCookie(res, req, rawRefreshToken);
+
+  // Non-blocking cleanup of expired or stale revoked refresh tokens
+  cleanupExpiredRefreshTokens(db);
+
+  return { accessToken, tokenHash };
+}
+
+/**
+ * Delete expired refresh tokens (expires_at < NOW()) and stale revoked tokens (> 1 day old).
+ */
+export async function cleanupExpiredRefreshTokens(dbInstance = null) {
+  try {
+    const db = dbInstance || getDb();
+    const now = new Date();
+    const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    await db
+      .delete(refresh_tokens)
+      .where(or(lt(refresh_tokens.expires_at, now), lt(refresh_tokens.revoked_at, oneDayAgo)));
+  } catch {
+    // Ignore cleanup errors if DB is not yet initialized
+  }
+}
+
+/**
+ * Revoke all active refresh token sessions for a user (used on password change, disable, etc.).
+ */
+export async function revokeAllUserSessions(db, userId) {
+  if (!userId) return;
+  await db.delete(refresh_tokens).where(eq(refresh_tokens.user_id, userId));
+}
+
+// Periodic background cleanup every 6 hours
+const refreshCleanupTimer = setInterval(() => {
+  cleanupExpiredRefreshTokens();
+}, 6 * 60 * 60 * 1000);
+
+if (typeof refreshCleanupTimer.unref === 'function') {
+  refreshCleanupTimer.unref();
+}
 
 export const register = async (req, res, next) => {
   try {
@@ -74,13 +199,14 @@ export const register = async (req, res, next) => {
         updated_at: users.updated_at,
       });
 
-    const token = generateToken(newUser);
+    const userWithType = { ...newUser, accountType: 'user' };
+    const { accessToken } = await issueSessionTokens(db, userWithType, req, res);
 
     return res.status(201).json({
       success: true,
       message: 'Account registered successfully.',
-      token,
-      user: newUser,
+      token: accessToken,
+      user: userWithType,
     });
   } catch (err) {
     next(err);
@@ -127,12 +253,12 @@ export const login = async (req, res, next) => {
         updated_at: user.updated_at,
       };
 
-      const token = generateToken(userSafe);
+      const { accessToken } = await issueSessionTokens(db, userSafe, req, res);
 
       return res.status(200).json({
         success: true,
         message: 'Login successful.',
-        token,
+        token: accessToken,
         user: userSafe,
       });
     }
@@ -177,12 +303,12 @@ export const login = async (req, res, next) => {
       updated_at: matchedMember.updated_at,
     };
 
-    const token = generateToken(memberSafe);
+    const { accessToken } = await issueSessionTokens(db, memberSafe, req, res);
 
     return res.status(200).json({
       success: true,
       message: 'Login successful.',
-      token,
+      token: accessToken,
       user: memberSafe,
     });
   } catch (err) {
@@ -274,9 +400,229 @@ export const changePassword = async (req, res, next) => {
       .set({ password_hash: newHash, updated_at: new Date() })
       .where(eq(users.id, req.user.id));
 
+    // Revoke all existing sessions on password change, then issue a fresh session for current device
+    await revokeAllUserSessions(db, req.user.id);
+    const { accessToken } = await issueSessionTokens(db, req.user, req, res);
+
     return res.status(200).json({
       success: true,
-      message: 'Password changed successfully.',
+      message: 'Password changed successfully. All other sessions have been signed out.',
+      token: accessToken,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /api/auth/refresh
+ * Rotate 3-day refresh token cookie and issue a fresh 30-minute access token.
+ * Includes reuse detection: if a revoked token is reused, revokes the entire session family.
+ */
+export const refreshAccessToken = async (req, res, next) => {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawRefreshToken = cookies[REFRESH_COOKIE_NAME] || req.body?.refreshToken;
+
+    if (!rawRefreshToken) {
+      return res.status(401).json({
+        success: false,
+        error: 'Refresh token missing. Please log in again.',
+      });
+    }
+
+    const db = getDb();
+    const tokenHash = hashRefreshToken(rawRefreshToken);
+
+    const [tokenRecord] = await db
+      .select()
+      .from(refresh_tokens)
+      .where(eq(refresh_tokens.token_hash, tokenHash))
+      .limit(1);
+
+    if (!tokenRecord) {
+      clearRefreshCookie(res, req);
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid refresh token. Please log in again.',
+      });
+    }
+
+    // Check absolute 30-day session lifetime for this family
+    const familyCreatedAt = tokenRecord.family_created_at
+      ? new Date(tokenRecord.family_created_at).getTime()
+      : new Date(tokenRecord.created_at).getTime();
+
+    if (Date.now() - familyCreatedAt >= MAX_SESSION_LIFETIME_MS) {
+      await db
+        .delete(refresh_tokens)
+        .where(eq(refresh_tokens.family_id, tokenRecord.family_id));
+
+      clearRefreshCookie(res, req);
+      return res.status(401).json({
+        success: false,
+        error: 'Session reached maximum 30-day lifetime. Please log in again.',
+      });
+    }
+
+    const isWithinGracePeriod =
+      Boolean(tokenRecord.revoked_at) &&
+      Boolean(tokenRecord.replaced_by_hash) &&
+      Date.now() - new Date(tokenRecord.revoked_at).getTime() <= ROTATION_GRACE_PERIOD_MS;
+
+    // Reuse detection: if revoked outside the 20s concurrent-request grace period, revoke entire family
+    if (tokenRecord.revoked_at && !isWithinGracePeriod) {
+      await db
+        .delete(refresh_tokens)
+        .where(eq(refresh_tokens.family_id, tokenRecord.family_id));
+
+      clearRefreshCookie(res, req);
+      return res.status(401).json({
+        success: false,
+        error: 'Refresh token reuse detected. Session revoked for security.',
+      });
+    }
+
+    if (new Date(tokenRecord.expires_at) <= new Date()) {
+      await db
+        .delete(refresh_tokens)
+        .where(eq(refresh_tokens.family_id, tokenRecord.family_id));
+
+      clearRefreshCookie(res, req);
+      return res.status(401).json({
+        success: false,
+        error: 'Refresh token expired. Please log in again.',
+      });
+    }
+
+    // Load live user or company_user
+    let userSafe = null;
+    if (tokenRecord.account_type === 'company_user') {
+      const [member] = await db
+        .select()
+        .from(company_users)
+        .where(eq(company_users.id, tokenRecord.user_id))
+        .limit(1);
+
+      if (!member || member.status === 'disabled') {
+        clearRefreshCookie(res, req);
+        return res.status(403).json({
+          success: false,
+          error: 'Company member account is inactive or no longer exists.',
+        });
+      }
+
+      userSafe = {
+        id: member.id,
+        name: member.name || member.email.split('@')[0],
+        email: member.email,
+        role: member.role,
+        accountType: 'company_user',
+        company_id: member.company_id,
+        is_active: member.status === 'active',
+        created_at: member.created_at,
+        updated_at: member.updated_at,
+      };
+    } else {
+      const [user] = await db
+        .select()
+        .from(users)
+        .where(eq(users.id, tokenRecord.user_id))
+        .limit(1);
+
+      if (!user || !user.is_active) {
+        clearRefreshCookie(res, req);
+        return res.status(403).json({
+          success: false,
+          error: 'User account is inactive or no longer exists.',
+        });
+      }
+
+      userSafe = {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        accountType: 'user',
+        avatar_url: user.avatar_url,
+        is_active: user.is_active,
+        created_at: user.created_at,
+        updated_at: user.updated_at,
+      };
+    }
+
+    // If within 20s rotation grace period (concurrent tabs / StrictMode), issue fresh access token without re-rotating
+    if (isWithinGracePeriod) {
+      return res.status(200).json({
+        success: true,
+        token: generateAccessToken(userSafe),
+        user: userSafe,
+      });
+    }
+
+    // Rotate token: issue new refresh token in same family (preserving family_created_at) & mark old one replaced
+    const { accessToken, tokenHash: newHash } = await issueSessionTokens(
+      db,
+      userSafe,
+      req,
+      res,
+      tokenRecord.family_id,
+      tokenRecord.family_created_at || tokenRecord.created_at
+    );
+
+    await db
+      .update(refresh_tokens)
+      .set({
+        revoked_at: new Date(),
+        replaced_by_hash: newHash,
+      })
+      .where(eq(refresh_tokens.id, tokenRecord.id));
+
+    return res.status(200).json({
+      success: true,
+      token: accessToken,
+      user: userSafe,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /api/auth/logout
+ * Revoke the current refresh token in PostgreSQL and clear the HttpOnly cookie.
+ */
+export const logoutUser = async (req, res, next) => {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawRefreshToken = cookies[REFRESH_COOKIE_NAME] || req.body?.refreshToken;
+
+    if (rawRefreshToken) {
+      const db = getDb();
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+
+      // Delete the entire session family on explicit logout
+      const [tokenRecord] = await db
+        .select({ family_id: refresh_tokens.family_id })
+        .from(refresh_tokens)
+        .where(eq(refresh_tokens.token_hash, tokenHash))
+        .limit(1);
+
+      if (tokenRecord?.family_id) {
+        await db
+          .delete(refresh_tokens)
+          .where(eq(refresh_tokens.family_id, tokenRecord.family_id));
+      } else {
+        await db
+          .delete(refresh_tokens)
+          .where(eq(refresh_tokens.token_hash, tokenHash));
+      }
+    }
+
+    clearRefreshCookie(res, req);
+    return res.status(200).json({
+      success: true,
+      message: 'Logged out successfully.',
     });
   } catch (err) {
     next(err);
@@ -286,6 +632,8 @@ export const changePassword = async (req, res, next) => {
 export default {
   register,
   login,
+  refreshAccessToken,
+  logoutUser,
   getMe,
   updateProfile,
   changePassword,

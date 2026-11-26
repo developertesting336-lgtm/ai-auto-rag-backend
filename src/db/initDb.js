@@ -388,6 +388,81 @@ export const initDb = async () => {
     await query(`CREATE INDEX IF NOT EXISTS idx_team_members_company_user_id ON team_members(company_user_id);`);
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_unique_pair ON team_members(team_id, company_user_id);`);
 
+    // 14. Connected Emails Table (Per-company Unipile email accounts managed by owner)
+    await query(`
+      CREATE TABLE IF NOT EXISTS connected_emails (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        label VARCHAR(255),
+        email_address VARCHAR(255) NOT NULL,
+        provider VARCHAR(50) NOT NULL DEFAULT 'unipile',
+        unipile_account_id VARCHAR(255) NOT NULL,
+        unipile_api_key_encrypted TEXT NOT NULL,
+        unipile_key_hint VARCHAR(50) NOT NULL,
+        unipile_dsn VARCHAR(255),
+        status VARCHAR(50) NOT NULL DEFAULT 'active',
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_connected_emails_company_id ON connected_emails(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_connected_emails_user_id ON connected_emails(user_id);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_connected_emails_company_email_unique ON connected_emails(company_id, LOWER(email_address));`);
+
+    // Ensure email_campaigns has connected_email & team routing columns
+    await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES companies(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS connected_email_id UUID REFERENCES connected_emails(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS connected_email_address VARCHAR(255);`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES companies(id) ON DELETE CASCADE;`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+
+    // 15. Unipile Accounts Table (Per-company Unipile credentials with KEYS_HASH encryption + SHA-256 hash)
+    await query(`
+      CREATE TABLE IF NOT EXISTS unipile_accounts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        account_name VARCHAR(255) NOT NULL,
+        unipile_account_id VARCHAR(255) NOT NULL,
+        unipile_dsn VARCHAR(255) NOT NULL,
+        api_key_encrypted TEXT NOT NULL,
+        api_key_hash VARCHAR(128) NOT NULL,
+        api_key_hint VARCHAR(50) NOT NULL,
+        status VARCHAR(50) NOT NULL DEFAULT 'active',
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_unipile_accounts_company_id ON unipile_accounts(company_id);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_unipile_accounts_company_account_unique ON unipile_accounts(company_id, unipile_account_id);`);
+    await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS unipile_account_ref_id UUID REFERENCES unipile_accounts(id) ON DELETE SET NULL;`);
+
+    // 16. Refresh Tokens Table (3-Day Revocable Refresh Tokens with Rotation & Family Tracking)
+    await query(`
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id UUID NOT NULL,
+        account_type VARCHAR(30) NOT NULL DEFAULT 'user',
+        company_id UUID,
+        token_hash VARCHAR(128) UNIQUE NOT NULL,
+        family_id UUID NOT NULL,
+        family_created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        revoked_at TIMESTAMP WITH TIME ZONE,
+        replaced_by_hash VARCHAR(128),
+        ip_address VARCHAR(100),
+        user_agent TEXT,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_refresh_tokens_token_hash ON refresh_tokens(token_hash);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens(user_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family_id ON refresh_tokens(family_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens(expires_at);`);
+    await query(`ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS family_created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP;`);
+
     // 11. Trigger function for updated_at
     await query(`
       CREATE OR REPLACE FUNCTION update_updated_at_column()

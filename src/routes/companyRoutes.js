@@ -20,7 +20,23 @@ import {
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
+  getCompanyEmails,
+  getCompanyEmailById,
+  syncCompanyEmailsFromUnipile,
 } from '../controllers/memberTeamController.js';
+import {
+  getConnectedEmails,
+  addConnectedEmail,
+  updateConnectedEmail,
+  deleteConnectedEmail,
+} from '../controllers/connectedEmailController.js';
+import {
+  getUnipileAccounts,
+  addUnipileAccount,
+  updateUnipileAccount,
+  testUnipileAccount,
+  deleteUnipileAccount,
+} from '../controllers/unipileAccountController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -65,5 +81,23 @@ router.post('/:companyId/teams', requireCompanyRole('owner', 'admin'), createCom
 router.delete('/:companyId/teams/:teamId', requireCompanyRole('owner', 'admin'), deleteCompanyTeam);
 router.post('/:companyId/teams/:teamId/members', requireCompanyRole('owner', 'admin'), assignTeamMembers);
 router.delete('/:companyId/teams/:teamId/members/:companyUserId', requireCompanyRole('owner', 'admin'), removeTeamMember);
+
+// Company & Team Incoming Mails (Accessible to owner, admin, and employee)
+router.get('/:companyId/emails', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmails);
+router.post('/:companyId/emails/sync', requireCompanyRole('owner', 'admin', 'employee'), syncCompanyEmailsFromUnipile);
+router.get('/:companyId/emails/:mailId', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmailById);
+
+// Connected Emails (Strictly Owner-only per company)
+router.get('/:companyId/connected-emails', requireCompanyRole('owner'), getConnectedEmails);
+router.post('/:companyId/connected-emails', requireCompanyRole('owner'), addConnectedEmail);
+router.put('/:companyId/connected-emails/:emailId', requireCompanyRole('owner'), updateConnectedEmail);
+router.delete('/:companyId/connected-emails/:emailId', requireCompanyRole('owner'), deleteConnectedEmail);
+
+// Unipile Accounts (Strictly Owner-only per company)
+router.get('/:companyId/unipile-accounts', requireCompanyRole('owner'), getUnipileAccounts);
+router.post('/:companyId/unipile-accounts', requireCompanyRole('owner'), addUnipileAccount);
+router.put('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), updateUnipileAccount);
+router.post('/:companyId/unipile-accounts/:accountId/test', requireCompanyRole('owner'), testUnipileAccount);
+router.delete('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), deleteUnipileAccount);
 
 export default router;

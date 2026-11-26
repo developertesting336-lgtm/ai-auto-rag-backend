@@ -5,6 +5,7 @@ import cors from 'cors';
 import { testConnection } from './src/config/db.js';
 import { initDb } from './src/db/initDb.js';
 import { serveChatbotWidget } from './src/controllers/embedController.js';
+import { brotliCompression } from './src/middleware/compressionMiddleware.js';
 import apiRoutes from './src/routes/index.js';
 
 const app = express();
@@ -13,8 +14,16 @@ const PORT = process.env.PORT || 8000;
 // Trust reverse proxy headers (e.g. Vercel / Nginx) for accurate client IP rate limiting
 app.set('trust proxy', 1);
 
-// Enable CORS
-app.use(cors());
+// Enable CORS with credentials support for HttpOnly refresh token cookies
+app.use(
+  cors({
+    origin: true,
+    credentials: true,
+  })
+);
+
+// Enable Brotli (with Gzip fallback) response compression for API & widget payloads
+app.use(brotliCompression());
 
 // Body parsing middleware (capturing rawBody for Stripe Webhook verification)
 app.use(

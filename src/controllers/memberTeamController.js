@@ -2,7 +2,12 @@ import bcrypt from 'bcryptjs';
 import { getDb } from '../db/drizzle.js';
 import { company_users, teams, team_members } from '../models/team.js';
 import { users } from '../models/user.js';
-import { eq, and, inArray, desc, sql } from 'drizzle-orm';
+import { refresh_tokens } from '../models/refreshToken.js';
+import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
+import { inbound_emails } from '../models/emailIntegration.js';
+import { unipile_accounts } from '../models/unipileAccount.js';
+import { decryptKey } from '../utils/crypto.js';
+import { eq, and, or, inArray, desc, ne, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ASSIGNABLE_ROLES = ['admin', 'employee'];
@@ -210,7 +215,7 @@ export const addCompanyMember = async (req, res, next) => {
 export const updateCompanyMember = async (req, res, next) => {
   try {
     const { memberId } = req.params;
-    const { role, status, name } = req.body;
+    const { role, status, name, email, password } = req.body;
     const db = getDb();
     const company = req.company;
 
@@ -266,11 +271,53 @@ export const updateCompanyMember = async (req, res, next) => {
       updates.name = name.trim();
     }
 
+    if (email !== undefined) {
+      if (!email || typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
+        return res.status(400).json({ success: false, error: 'A valid email address is required.' });
+      }
+      const normalizedEmail = email.toLowerCase().trim();
+      const [dup] = await db
+        .select({ id: company_users.id })
+        .from(company_users)
+        .where(
+          and(
+            eq(company_users.company_id, company.id),
+            sql`LOWER(${company_users.email}) = LOWER(${normalizedEmail})`,
+            ne(company_users.id, memberId)
+          )
+        )
+        .limit(1);
+
+      if (dup) {
+        return res.status(409).json({
+          success: false,
+          error: 'Another member with this email already exists in this company.',
+        });
+      }
+      updates.email = normalizedEmail;
+    }
+
+    if (password !== undefined && typeof password === 'string' && password.length > 0) {
+      if (password.length < 6) {
+        return res.status(400).json({
+          success: false,
+          error: 'Password must be at least 6 characters long.',
+        });
+      }
+      const salt = await bcrypt.genSalt(10);
+      updates.password_hash = await bcrypt.hash(password, salt);
+    }
+
     const [updated] = await db
       .update(company_users)
       .set(updates)
       .where(and(eq(company_users.id, memberId), eq(company_users.company_id, company.id)))
       .returning(safeMemberSelect);
+
+    // Revoke all refresh token sessions if member was disabled or had role/password changed
+    if (updates.status === 'disabled' || updates.role || updates.password_hash) {
+      await db.delete(refresh_tokens).where(eq(refresh_tokens.user_id, memberId));
+    }
 
     return res.status(200).json({
       success: true,
@@ -315,6 +362,8 @@ export const deleteCompanyMember = async (req, res, next) => {
         error: 'Only the company owner can remove an admin.',
       });
     }
+
+    await db.delete(refresh_tokens).where(eq(refresh_tokens.user_id, memberId));
 
     await db
       .delete(company_users)
@@ -598,6 +647,472 @@ export const removeTeamMember = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/companies/:companyId/emails
+ * Returns incoming mails (campaign logs + inbound webhook/synced emails) for this company/team.
+ * Employees see mails routed to their assigned teams (plus unassigned company-wide mails).
+ */
+export const getCompanyEmails = async (req, res, next) => {
+  try {
+    const db = getDb();
+    const company = req.company;
+    const requestedTeamId = req.query.teamId ? String(req.query.teamId).trim() : null;
+
+    // Load all teams in company for name lookup & employee team-inbox scoping
+    const companyTeamsList = await db
+      .select({ id: teams.id, name: teams.name })
+      .from(teams)
+      .where(eq(teams.company_id, company.id));
+    const teamNameMap = new Map(companyTeamsList.map((t) => [t.id, t.name]));
+
+    let allowedTeamIds = null;
+    if (req.companyRole === 'employee') {
+      // Find which teams this employee belongs to
+      const myMemberRows = await db
+        .select({ id: company_users.id })
+        .from(company_users)
+        .where(
+          and(
+            eq(company_users.company_id, company.id),
+            or(
+              eq(company_users.id, req.user.id),
+              sql`LOWER(${company_users.email}) = LOWER(${req.user.email})`
+            )
+          )
+        );
+      const myIds = myMemberRows.map((r) => r.id);
+      if (myIds.length > 0) {
+        const myAssignments = await db
+          .select({ team_id: team_members.team_id })
+          .from(team_members)
+          .where(inArray(team_members.company_user_id, myIds));
+        allowedTeamIds = new Set(myAssignments.map((a) => a.team_id));
+      } else {
+        allowedTeamIds = new Set();
+      }
+    }
+
+    // 1. Fetch campaign email logs belonging to this company's campaigns (or owner's campaigns)
+    const campaignLogs = await db
+      .select({
+        id: campaign_email_logs.id,
+        campaign_id: campaign_email_logs.campaign_id,
+        campaign_name: email_campaigns.name,
+        team_id: email_campaigns.team_id,
+        message_id: campaign_email_logs.message_id,
+        account_id: campaign_email_logs.account_id,
+        from_email: campaign_email_logs.from_email,
+        from_name: campaign_email_logs.from_name,
+        to_email: campaign_email_logs.to_email,
+        subject: campaign_email_logs.subject,
+        snippet: campaign_email_logs.snippet,
+        body: campaign_email_logs.body,
+        reply_status: campaign_email_logs.reply_status,
+        ai_generated_reply: campaign_email_logs.ai_generated_reply,
+        ai_model_used: campaign_email_logs.ai_model_used,
+        created_at: campaign_email_logs.created_at,
+      })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        or(
+          eq(email_campaigns.company_id, company.id),
+          eq(email_campaigns.user_id, company.user_id)
+        )
+      )
+      .orderBy(desc(campaign_email_logs.created_at))
+      .limit(100);
+
+    // 2. Fetch general inbound_emails belonging to the company or owner
+    const directInbound = await db
+      .select({
+        id: inbound_emails.id,
+        company_id: inbound_emails.company_id,
+        team_id: inbound_emails.team_id,
+        message_id: inbound_emails.message_id,
+        account_id: inbound_emails.account_id,
+        from_email: inbound_emails.from_email,
+        from_name: inbound_emails.from_name,
+        to_email: inbound_emails.to_email,
+        subject: inbound_emails.subject,
+        snippet: inbound_emails.snippet,
+        body: inbound_emails.body,
+        reply_status: inbound_emails.reply_status,
+        reply_text: inbound_emails.reply_text,
+        created_at: inbound_emails.created_at,
+      })
+      .from(inbound_emails)
+      .where(
+        or(
+          eq(inbound_emails.company_id, company.id),
+          eq(inbound_emails.user_id, company.user_id)
+        )
+      )
+      .orderBy(desc(inbound_emails.created_at))
+      .limit(100);
+
+    let unified = [
+      ...campaignLogs.map((l) => ({
+        id: l.id,
+        source: 'campaign',
+        campaign_id: l.campaign_id,
+        campaign_name: l.campaign_name,
+        team_id: l.team_id || null,
+        team_name: l.team_id ? (teamNameMap.get(l.team_id) || null) : null,
+        message_id: l.message_id || null,
+        account_id: l.account_id || null,
+        from_email: l.from_email || '',
+        from_name: l.from_name || '',
+        to_email: l.to_email || '',
+        subject: l.subject || 'No Subject',
+        snippet: l.snippet || '',
+        body: l.body || l.snippet || '',
+        reply_status: l.reply_status || 'received',
+        ai_generated_reply: l.ai_generated_reply || null,
+        ai_model_used: l.ai_model_used || null,
+        created_at: l.created_at,
+      })),
+      ...directInbound.map((e) => ({
+        id: e.id,
+        source: 'inbound',
+        campaign_id: null,
+        campaign_name: 'Unipile Inbox',
+        team_id: e.team_id || null,
+        team_name: e.team_id ? (teamNameMap.get(e.team_id) || null) : null,
+        message_id: e.message_id || null,
+        account_id: e.account_id || null,
+        from_email: e.from_email || '',
+        from_name: e.from_name || '',
+        to_email: e.to_email || '',
+        subject: e.subject || 'No Subject',
+        snippet: e.snippet || '',
+        body: e.body || e.snippet || '',
+        reply_status: e.reply_status || 'received',
+        ai_generated_reply: e.reply_text || null,
+        ai_model_used: null,
+        created_at: e.created_at,
+      })),
+    ];
+
+    if (allowedTeamIds !== null) {
+      unified = unified.filter((m) => !m.team_id || allowedTeamIds.has(m.team_id));
+    }
+    if (requestedTeamId && requestedTeamId !== 'all') {
+      unified = unified.filter((m) => m.team_id === requestedTeamId);
+    }
+
+    unified.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+    return res.status(200).json({
+      success: true,
+      emails: unified,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/companies/:companyId/emails/:mailId
+ * Opens a mail in the Team Inbox and fetches its full content live through Unipile API when available.
+ */
+export const getCompanyEmailById = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const db = getDb();
+    const company = req.company;
+
+    let mailRecord = null;
+    let source = 'database';
+    let unipileCredentials = null;
+
+    // 1. Check campaign_email_logs first
+    const [campLog] = await db
+      .select({
+        log: campaign_email_logs,
+        campaignName: email_campaigns.name,
+        teamId: email_campaigns.team_id,
+        campUnipileAccountId: email_campaigns.unipile_account_id,
+        campUnipileDsn: email_campaigns.unipile_dsn,
+        campUnipileKeyEnc: email_campaigns.unipile_api_key_encrypted,
+      })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        and(
+          eq(campaign_email_logs.id, mailId),
+          or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id))
+        )
+      )
+      .limit(1);
+
+    if (campLog) {
+      mailRecord = {
+        id: campLog.log.id,
+        source: 'campaign',
+        campaign_id: campLog.log.campaign_id,
+        campaign_name: campLog.campaignName,
+        team_id: campLog.teamId || null,
+        message_id: campLog.log.message_id || null,
+        account_id: campLog.log.account_id || campLog.campUnipileAccountId || null,
+        from_email: campLog.log.from_email || '',
+        from_name: campLog.log.from_name || '',
+        to_email: campLog.log.to_email || '',
+        subject: campLog.log.subject || 'No Subject',
+        snippet: campLog.log.snippet || '',
+        body: campLog.log.body || campLog.log.snippet || '',
+        reply_status: campLog.log.reply_status || 'received',
+        ai_generated_reply: campLog.log.ai_generated_reply || null,
+        ai_model_used: campLog.log.ai_model_used || null,
+        created_at: campLog.log.created_at,
+      };
+      if (campLog.campUnipileKeyEnc) {
+        unipileCredentials = {
+          dsn: campLog.campUnipileDsn || 'https://api.unipile.com',
+          apiKey: decryptKey(campLog.campUnipileKeyEnc),
+        };
+      }
+    } else {
+      // 2. Check inbound_emails
+      const [inbound] = await db
+        .select()
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.id, mailId),
+            or(eq(inbound_emails.company_id, company.id), eq(inbound_emails.user_id, company.user_id))
+          )
+        )
+        .limit(1);
+
+      if (inbound) {
+        mailRecord = {
+          id: inbound.id,
+          source: 'inbound',
+          campaign_id: null,
+          campaign_name: 'Unipile Inbox',
+          team_id: inbound.team_id || null,
+          message_id: inbound.message_id || null,
+          account_id: inbound.account_id || null,
+          from_email: inbound.from_email || '',
+          from_name: inbound.from_name || '',
+          to_email: inbound.to_email || '',
+          subject: inbound.subject || 'No Subject',
+          snippet: inbound.snippet || '',
+          body: inbound.body || inbound.snippet || '',
+          reply_status: inbound.reply_status || 'received',
+          ai_generated_reply: inbound.reply_text || null,
+          ai_model_used: null,
+          created_at: inbound.created_at,
+        };
+      }
+    }
+
+    if (!mailRecord) {
+      return res.status(404).json({ success: false, error: 'Email not found in company inbox.' });
+    }
+
+    // 3. Resolve company's Unipile account credentials if not already set from campaign
+    if (!unipileCredentials) {
+      const companyUniAccounts = await db
+        .select()
+        .from(unipile_accounts)
+        .where(and(eq(unipile_accounts.company_id, company.id), eq(unipile_accounts.status, 'active')))
+        .orderBy(desc(unipile_accounts.created_at));
+
+      const matchedUni =
+        companyUniAccounts.find((ua) => mailRecord.account_id && ua.unipile_account_id === mailRecord.account_id) ||
+        companyUniAccounts[0];
+
+      if (matchedUni) {
+        unipileCredentials = {
+          dsn: matchedUni.unipile_dsn,
+          apiKey: decryptKey(matchedUni.api_key_encrypted),
+        };
+      }
+    }
+
+    let unipileLive = null;
+    let unipileNote = null;
+
+    // 4. Fetch full email live from Unipile if we have a real message_id and Unipile credentials
+    if (
+      mailRecord.message_id &&
+      unipileCredentials?.apiKey &&
+      !mailRecord.message_id.startsWith('sim_') &&
+      !mailRecord.message_id.startsWith('msg_sim_')
+    ) {
+      const dsn = (unipileCredentials.dsn || 'https://api.unipile.com').replace(/\/+$/, '');
+      const endpoints = [
+        `${dsn}/api/v1/emails/${encodeURIComponent(mailRecord.message_id)}`,
+        `${dsn}/api/v1/messages/${encodeURIComponent(mailRecord.message_id)}`,
+      ];
+
+      for (const endpoint of endpoints) {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 7000);
+          const uniRes = await fetch(endpoint, {
+            headers: {
+              'X-API-KEY': unipileCredentials.apiKey,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          });
+          clearTimeout(timeoutId);
+
+          if (uniRes.ok) {
+            const data = await uniRes.json();
+            if (data && (data.id || data.subject || data.body || data.body_plain || data.body_html)) {
+              unipileLive = data;
+              source = 'unipile_live';
+              const fullText =
+                data.body_plain ||
+                (data.body ? String(data.body).replace(/<[^>]*>?/gm, '').trim() : '') ||
+                (data.body_html ? String(data.body_html).replace(/<[^>]*>?/gm, '').trim() : '') ||
+                data.text ||
+                mailRecord.body;
+              mailRecord.body = fullText || mailRecord.body;
+              if (data.subject) mailRecord.subject = data.subject;
+              break;
+            }
+          }
+        } catch (err) {
+          unipileNote = err.message;
+        }
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      email: mailRecord,
+      source,
+      unipileLive,
+      unipileNote,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /api/companies/:companyId/emails/sync
+ * Fetches recent incoming mails from the company's connected Unipile accounts
+ * and stores (subject, sender, short body preview) in inbound_emails.
+ */
+export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
+  try {
+    const db = getDb();
+    const company = req.company;
+
+    const accounts = await db
+      .select()
+      .from(unipile_accounts)
+      .where(and(eq(unipile_accounts.company_id, company.id), eq(unipile_accounts.status, 'active')));
+
+    if (accounts.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'No active Unipile accounts configured for this company. Connect a Unipile account first.',
+      });
+    }
+
+    let syncedCount = 0;
+
+    for (const acc of accounts) {
+      const apiKey = decryptKey(acc.api_key_encrypted);
+      if (!apiKey) continue;
+
+      const dsn = acc.unipile_dsn.replace(/\/+$/, '');
+      const url = `${dsn}/api/v1/emails?account_id=${encodeURIComponent(acc.unipile_account_id)}&limit=25`;
+
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        const uniRes = await fetch(url, {
+          headers: {
+            'X-API-KEY': apiKey,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        clearTimeout(timeoutId);
+
+        if (!uniRes.ok) continue;
+        const data = await uniRes.json();
+        const items = Array.isArray(data?.items) ? data.items : [];
+
+        for (const item of items) {
+          const messageId = item.id || item.message_id || null;
+          if (!messageId) continue;
+
+          // Deduplicate by message_id for this company
+          const [exists] = await db
+            .select({ id: inbound_emails.id })
+            .from(inbound_emails)
+            .where(
+              and(
+                eq(inbound_emails.message_id, String(messageId)),
+                or(eq(inbound_emails.company_id, company.id), eq(inbound_emails.user_id, company.user_id))
+              )
+            )
+            .limit(1);
+
+          if (exists) continue;
+
+          const fromObj = item.from_attendee || item.from || {};
+          const fromEmail =
+            typeof fromObj === 'object'
+              ? (fromObj.identifier || fromObj.email || fromObj.address || '')
+              : String(fromObj || '');
+          const fromName =
+            typeof fromObj === 'object'
+              ? (fromObj.display_name || fromObj.name || '')
+              : '';
+          const toEmail = Array.isArray(item.to_attendees || item.to)
+            ? (item.to_attendees || item.to)
+                .map((t) => (typeof t === 'object' ? t.identifier || t.email || '' : String(t)))
+                .join(', ')
+            : '';
+
+          const subject = item.subject || 'No Subject';
+          const rawPreview = item.snippet || item.body_plain || item.body || '';
+          const plainPreview = String(rawPreview).replace(/<[^>]*>?/gm, '').trim().slice(0, 180);
+
+          await db.insert(inbound_emails).values({
+            user_id: company.user_id,
+            company_id: company.id,
+            account_id: acc.unipile_account_id,
+            message_id: String(messageId),
+            from_email: fromEmail,
+            from_name: fromName,
+            to_email: toEmail,
+            subject,
+            snippet: plainPreview,
+            body: '', // Full body is fetched live from Unipile when opened in Team Inbox
+            reply_status: 'received',
+            raw_payload: item,
+          });
+          syncedCount++;
+        }
+      } catch {
+        // Continue syncing other accounts if one fails
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      syncedCount,
+      message:
+        syncedCount > 0
+          ? `Synced ${syncedCount} new email${syncedCount === 1 ? '' : 's'} from Unipile.`
+          : 'Inbox is already up to date with Unipile.',
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -608,4 +1123,7 @@ export default {
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
+  getCompanyEmails,
+  getCompanyEmailById,
+  syncCompanyEmailsFromUnipile,
 };

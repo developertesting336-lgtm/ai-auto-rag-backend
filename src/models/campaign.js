@@ -11,6 +11,9 @@ import {
 } from 'drizzle-orm/pg-core';
 import { users } from './user.js';
 import { ai_models } from './aiModel.js';
+import { companies } from './company.js';
+import { connected_emails } from './connectedEmail.js';
+import { teams } from './team.js';
 
 export const email_campaigns = pgTable(
   'email_campaigns',
@@ -19,6 +22,10 @@ export const email_campaigns = pgTable(
     user_id: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    company_id: uuid('company_id').references(() => companies.id, { onDelete: 'set null' }),
+    team_id: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
+    connected_email_id: uuid('connected_email_id').references(() => connected_emails.id, { onDelete: 'set null' }),
+    connected_email_address: varchar('connected_email_address', { length: 255 }),
     name: varchar('name', { length: 255 }).notNull(),
     description: text('description'),
     webhook_token: varchar('webhook_token', { length: 255 }).unique().notNull(),

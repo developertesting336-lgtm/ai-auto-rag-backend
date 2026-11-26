@@ -127,3 +127,10 @@ export const pdfUploadRateLimiter = createRateLimiter({
   keyGenerator: (req) => req.user?.id || getClientIp(req),
   message: 'PDF upload rate limit reached (max 20 uploads per minute). Please wait before uploading more files.',
 });
+
+export const refreshRateLimiter = createRateLimiter({
+  keyPrefix: 'auth_refresh',
+  windowMs: 60 * 1000, // 1 minute
+  max: 30,
+  message: 'Too many token refresh attempts. Please wait a minute.',
+});

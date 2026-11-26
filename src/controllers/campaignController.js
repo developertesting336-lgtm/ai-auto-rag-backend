@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { getDb } from '../db/drizzle.js';
 import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
 import { ai_models } from '../models/aiModel.js';
+import { connected_emails } from '../models/connectedEmail.js';
+import { companies } from '../models/company.js';
 import { eq, and, desc } from 'drizzle-orm';
 import { encryptKey, decryptKey, maskApiKey } from '../utils/crypto.js';
 import { executeAiModelInference } from '../services/aiInferenceService.js';
@@ -29,6 +31,10 @@ export const getCampaigns = async (req, res, next) => {
       .select({
         id: email_campaigns.id,
         user_id: email_campaigns.user_id,
+        company_id: email_campaigns.company_id,
+        team_id: email_campaigns.team_id,
+        connected_email_id: email_campaigns.connected_email_id,
+        connected_email_address: email_campaigns.connected_email_address,
         name: email_campaigns.name,
         description: email_campaigns.description,
         webhook_token: email_campaigns.webhook_token,
@@ -71,6 +77,9 @@ export const createCampaign = async (req, res, next) => {
     const {
       name,
       description = '',
+      company_id = null,
+      team_id = null,
+      connected_email_id = null,
       unipile_api_key = '',
       unipile_account_id = '',
       unipile_dsn = '',
@@ -122,20 +131,53 @@ export const createCampaign = async (req, res, next) => {
     }
 
     const trimmedUnipileKey = (unipile_api_key || '').trim();
-    const encryptedUnipileKey = trimmedUnipileKey ? encryptKey(trimmedUnipileKey) : null;
-    const unipileKeyHint = trimmedUnipileKey ? maskApiKey(trimmedUnipileKey) : null;
+    let encryptedUnipileKey = trimmedUnipileKey ? encryptKey(trimmedUnipileKey) : null;
+    let unipileKeyHint = trimmedUnipileKey ? maskApiKey(trimmedUnipileKey) : null;
+    let resolvedAccountId = unipile_account_id ? unipile_account_id.trim() : null;
+    let resolvedDsn = unipile_dsn ? unipile_dsn.trim() : null;
+    let resolvedCompanyId = company_id || null;
+    let resolvedConnectedEmailId = null;
+    let resolvedConnectedEmailAddress = null;
+
+    if (connected_email_id) {
+      const [connEmail] = await db
+        .select({
+          email: connected_emails,
+          companyUserId: companies.user_id,
+        })
+        .from(connected_emails)
+        .innerJoin(companies, eq(connected_emails.company_id, companies.id))
+        .where(eq(connected_emails.id, connected_email_id))
+        .limit(1);
+
+      if (!connEmail || (connEmail.companyUserId !== req.user.id && connEmail.email.user_id !== req.user.id)) {
+        return res.status(404).json({ success: false, error: 'Selected connected email not found or unauthorized.' });
+      }
+
+      resolvedConnectedEmailId = connEmail.email.id;
+      resolvedConnectedEmailAddress = connEmail.email.email_address;
+      resolvedCompanyId = connEmail.email.company_id;
+      resolvedAccountId = connEmail.email.unipile_account_id;
+      resolvedDsn = connEmail.email.unipile_dsn || resolvedDsn;
+      encryptedUnipileKey = connEmail.email.unipile_api_key_encrypted;
+      unipileKeyHint = connEmail.email.unipile_key_hint;
+    }
 
     const [created] = await db
       .insert(email_campaigns)
       .values({
         user_id: req.user.id,
+        company_id: resolvedCompanyId,
+        team_id: team_id || null,
+        connected_email_id: resolvedConnectedEmailId,
+        connected_email_address: resolvedConnectedEmailAddress,
         name: name.trim(),
         description: description ? description.trim() : '',
         webhook_token: token,
         unipile_api_key_encrypted: encryptedUnipileKey,
         unipile_key_hint: unipileKeyHint,
-        unipile_account_id: unipile_account_id ? unipile_account_id.trim() : null,
-        unipile_dsn: unipile_dsn ? unipile_dsn.trim() : null,
+        unipile_account_id: resolvedAccountId,
+        unipile_dsn: resolvedDsn,
         ai_model_id: resolvedModelId || null,
         ai_model_name: modelName,
         ai_provider: modelProvider,
@@ -222,6 +264,9 @@ export const updateCampaign = async (req, res, next) => {
     const {
       name,
       description,
+      company_id,
+      team_id,
+      connected_email_id,
       unipile_api_key,
       unipile_account_id,
       unipile_dsn,
@@ -249,6 +294,8 @@ export const updateCampaign = async (req, res, next) => {
 
     if (name) updates.name = name.trim();
     if (description !== undefined) updates.description = description.trim();
+    if (company_id !== undefined) updates.company_id = company_id || null;
+    if (team_id !== undefined) updates.team_id = team_id || null;
     if (unipile_account_id !== undefined) updates.unipile_account_id = unipile_account_id.trim();
     if (unipile_dsn !== undefined) updates.unipile_dsn = unipile_dsn.trim();
     if (ai_prompt) updates.ai_prompt = ai_prompt.trim();
@@ -258,6 +305,31 @@ export const updateCampaign = async (req, res, next) => {
       const trimmed = unipile_api_key.trim();
       updates.unipile_api_key_encrypted = encryptKey(trimmed);
       updates.unipile_key_hint = maskApiKey(trimmed);
+    }
+
+    if (connected_email_id) {
+      const [connEmail] = await db
+        .select({
+          email: connected_emails,
+          companyUserId: companies.user_id,
+        })
+        .from(connected_emails)
+        .innerJoin(companies, eq(connected_emails.company_id, companies.id))
+        .where(eq(connected_emails.id, connected_email_id))
+        .limit(1);
+
+      if (connEmail && (connEmail.companyUserId === req.user.id || connEmail.email.user_id === req.user.id)) {
+        updates.connected_email_id = connEmail.email.id;
+        updates.connected_email_address = connEmail.email.email_address;
+        updates.company_id = connEmail.email.company_id;
+        updates.unipile_account_id = connEmail.email.unipile_account_id;
+        if (connEmail.email.unipile_dsn) updates.unipile_dsn = connEmail.email.unipile_dsn;
+        updates.unipile_api_key_encrypted = connEmail.email.unipile_api_key_encrypted;
+        updates.unipile_key_hint = connEmail.email.unipile_key_hint;
+      }
+    } else if (connected_email_id === '') {
+      updates.connected_email_id = null;
+      updates.connected_email_address = null;
     }
 
     if (ai_model_id) {

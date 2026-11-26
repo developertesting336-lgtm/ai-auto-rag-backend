@@ -9,6 +9,8 @@ import {
   jsonb,
 } from 'drizzle-orm/pg-core';
 import { users } from './user.js';
+import { companies } from './company.js';
+import { teams } from './team.js';
 
 export const email_integrations = pgTable(
   'email_integrations',
@@ -42,6 +44,8 @@ export const inbound_emails = pgTable(
     user_id: uuid('user_id')
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' }),
+    company_id: uuid('company_id').references(() => companies.id, { onDelete: 'cascade' }),
+    team_id: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
     account_id: varchar('account_id', { length: 255 }),
     message_id: varchar('message_id', { length: 255 }),
     from_email: varchar('from_email', { length: 255 }),
