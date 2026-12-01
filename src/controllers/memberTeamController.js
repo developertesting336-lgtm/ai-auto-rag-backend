@@ -4,10 +4,11 @@ import { company_users, teams, team_members } from '../models/team.js';
 import { users } from '../models/user.js';
 import { refresh_tokens } from '../models/refreshToken.js';
 import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
-import { inbound_emails } from '../models/emailIntegration.js';
+import { inbound_emails, email_notes } from '../models/emailIntegration.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { decryptKey } from '../utils/crypto.js';
-import { eq, and, or, inArray, desc, ne, sql } from 'drizzle-orm';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
+import { eq, and, or, inArray, desc, asc, ne, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ASSIGNABLE_ROLES = ['admin', 'employee'];
@@ -427,10 +428,22 @@ export const getCompanyTeams = async (req, res, next) => {
       }
     }
 
-    const enrichedTeams = companyTeams.map((t) => ({
+    let enrichedTeams = companyTeams.map((t) => ({
       ...t,
       members: membersByTeam.get(t.id) || [],
     }));
+
+    // Employees should only see teams they are assigned to
+    if (req.companyRole === 'employee') {
+      const userEmail = req.user.email?.toLowerCase();
+      enrichedTeams = enrichedTeams.filter((t) =>
+        t.members.some(
+          (m) =>
+            m.id === req.user.id ||
+            (userEmail && m.email?.toLowerCase() === userEmail)
+        )
+      );
+    }
 
     return res.status(200).json({
       success: true,
@@ -442,18 +455,34 @@ export const getCompanyTeams = async (req, res, next) => {
   }
 };
 
+function parseReplyGoalMinutes(value) {
+  if (value === undefined || value === null || value === '') {
+    return { value: null };
+  }
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1 || num > 43200) {
+    return { error: 'Team reply goal must be a whole number between 1 and 43200 minutes (30 days).' };
+  }
+  return { value: num };
+}
+
 /**
  * POST /api/companies/:companyId/teams
  * Create a new team under the company. Restricted to owner / admin.
  */
 export const createCompanyTeam = async (req, res, next) => {
   try {
-    const { name, description = '' } = req.body;
+    const { name, description = '', reply_goal_minutes } = req.body;
     const db = getDb();
     const company = req.company;
 
     if (!name || typeof name !== 'string' || name.trim().length === 0) {
       return res.status(400).json({ success: false, error: 'Team name is required.' });
+    }
+
+    const parsedGoal = parseReplyGoalMinutes(reply_goal_minutes);
+    if (parsedGoal.error) {
+      return res.status(400).json({ success: false, error: parsedGoal.error });
     }
 
     const trimmedName = name.trim();
@@ -485,6 +514,7 @@ export const createCompanyTeam = async (req, res, next) => {
         company_id: company.id,
         name: trimmedName,
         description: typeof description === 'string' ? description.trim() : '',
+        reply_goal_minutes: parsedGoal.value,
         created_by: createdBy,
       })
       .returning();
@@ -493,6 +523,97 @@ export const createCompanyTeam = async (req, res, next) => {
       success: true,
       message: `Team "${created.name}" created successfully.`,
       team: { ...created, members: [] },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * PUT /api/companies/:companyId/teams/:teamId
+ * Update team name, description, or reply_goal_minutes. Restricted to owner / admin.
+ */
+export const updateCompanyTeam = async (req, res, next) => {
+  try {
+    const { teamId } = req.params;
+    const { name, description, reply_goal_minutes } = req.body;
+    const db = getDb();
+    const company = req.company;
+
+    const [existingTeam] = await db
+      .select()
+      .from(teams)
+      .where(and(eq(teams.id, teamId), eq(teams.company_id, company.id)))
+      .limit(1);
+
+    if (!existingTeam) {
+      return res.status(404).json({ success: false, error: 'Team not found.' });
+    }
+
+    const updates = { updated_at: new Date() };
+
+    if (name !== undefined) {
+      if (typeof name !== 'string' || name.trim().length === 0) {
+        return res.status(400).json({ success: false, error: 'Team name cannot be empty.' });
+      }
+      const trimmedName = name.trim();
+      const [dup] = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.company_id, company.id),
+            sql`LOWER(${teams.name}) = LOWER(${trimmedName})`,
+            ne(teams.id, teamId)
+          )
+        )
+        .limit(1);
+
+      if (dup) {
+        return res.status(409).json({
+          success: false,
+          error: `Another team named "${trimmedName}" already exists in this company.`,
+        });
+      }
+      updates.name = trimmedName;
+    }
+
+    if (description !== undefined) {
+      updates.description = typeof description === 'string' ? description.trim() : '';
+    }
+
+    if (reply_goal_minutes !== undefined) {
+      const parsedGoal = parseReplyGoalMinutes(reply_goal_minutes);
+      if (parsedGoal.error) {
+        return res.status(400).json({ success: false, error: parsedGoal.error });
+      }
+      updates.reply_goal_minutes = parsedGoal.value;
+    }
+
+    const [updated] = await db
+      .update(teams)
+      .set(updates)
+      .where(and(eq(teams.id, teamId), eq(teams.company_id, company.id)))
+      .returning();
+
+    const assignments = await db
+      .select({
+        role_in_team: team_members.role_in_team,
+        assigned_at: team_members.assigned_at,
+        id: company_users.id,
+        name: company_users.name,
+        email: company_users.email,
+        role: company_users.role,
+        status: company_users.status,
+      })
+      .from(team_members)
+      .innerJoin(company_users, eq(team_members.company_user_id, company_users.id))
+      .where(eq(team_members.team_id, teamId));
+
+    return res.status(200).json({
+      success: true,
+      message: `Team "${updated.name}" updated successfully.`,
+      team: { ...updated, members: assignments },
     });
   } catch (err) {
     next(err);
@@ -658,12 +779,12 @@ export const getCompanyEmails = async (req, res, next) => {
     const company = req.company;
     const requestedTeamId = req.query.teamId ? String(req.query.teamId).trim() : null;
 
-    // Load all teams in company for name lookup & employee team-inbox scoping
+    // Load all teams in company for name & reply goal lookup & employee team-inbox scoping
     const companyTeamsList = await db
-      .select({ id: teams.id, name: teams.name })
+      .select({ id: teams.id, name: teams.name, reply_goal_minutes: teams.reply_goal_minutes })
       .from(teams)
       .where(eq(teams.company_id, company.id));
-    const teamNameMap = new Map(companyTeamsList.map((t) => [t.id, t.name]));
+    const teamMap = new Map(companyTeamsList.map((t) => [t.id, t]));
 
     let allowedTeamIds = null;
     if (req.companyRole === 'employee') {
@@ -758,7 +879,8 @@ export const getCompanyEmails = async (req, res, next) => {
         campaign_id: l.campaign_id,
         campaign_name: l.campaign_name,
         team_id: l.team_id || null,
-        team_name: l.team_id ? (teamNameMap.get(l.team_id) || null) : null,
+        team_name: l.team_id ? (teamMap.get(l.team_id)?.name || null) : null,
+        team_reply_goal_minutes: l.team_id ? (teamMap.get(l.team_id)?.reply_goal_minutes ?? null) : null,
         message_id: l.message_id || null,
         account_id: l.account_id || null,
         from_email: l.from_email || '',
@@ -778,7 +900,8 @@ export const getCompanyEmails = async (req, res, next) => {
         campaign_id: null,
         campaign_name: 'Unipile Inbox',
         team_id: e.team_id || null,
-        team_name: e.team_id ? (teamNameMap.get(e.team_id) || null) : null,
+        team_name: e.team_id ? (teamMap.get(e.team_id)?.name || null) : null,
+        team_reply_goal_minutes: e.team_id ? (teamMap.get(e.team_id)?.reply_goal_minutes ?? null) : null,
         message_id: e.message_id || null,
         account_id: e.account_id || null,
         from_email: e.from_email || '',
@@ -802,6 +925,25 @@ export const getCompanyEmails = async (req, res, next) => {
     }
 
     unified.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+    // Attach internal note/comment counts for each email
+    const mailIds = unified.map((m) => m.id);
+    if (mailIds.length > 0) {
+      const noteCounts = await db
+        .select({
+          mail_id: email_notes.mail_id,
+          count: sql`COUNT(*)::int`,
+        })
+        .from(email_notes)
+        .where(and(eq(email_notes.company_id, company.id), inArray(email_notes.mail_id, mailIds)))
+        .groupBy(email_notes.mail_id);
+
+      const countMap = new Map(noteCounts.map((r) => [r.mail_id, Number(r.count) || 0]));
+      unified = unified.map((m) => ({
+        ...m,
+        notes_count: countMap.get(m.id) || 0,
+      }));
+    }
 
     return res.status(200).json({
       success: true,
@@ -934,6 +1076,35 @@ export const getCompanyEmailById = async (req, res, next) => {
 
     let unipileLive = null;
     let unipileNote = null;
+    const forceRefresh = req.query.refresh === 'true';
+    const cacheKey = `email:full:${company.id}:${mailRecord.id}:${mailRecord.reply_status}`;
+
+    // 3b. Load internal notes & comments attached to this email
+    const notes = await db
+      .select()
+      .from(email_notes)
+      .where(and(eq(email_notes.company_id, company.id), eq(email_notes.mail_id, mailRecord.id)))
+      .orderBy(asc(email_notes.created_at));
+
+    // 3c. Check Upstash Redis cache first (1 hour TTL) unless ?refresh=true is requested
+    if (!forceRefresh) {
+      const cachedEmail = await getCachedJson(cacheKey);
+      if (cachedEmail && (cachedEmail.body || cachedEmail.unipileLive)) {
+        mailRecord.body = cachedEmail.body || mailRecord.body;
+        if (cachedEmail.subject) mailRecord.subject = cachedEmail.subject;
+        unipileLive = cachedEmail.unipileLive || null;
+        source = 'redis_cache';
+
+        return res.status(200).json({
+          success: true,
+          email: mailRecord,
+          notes,
+          source,
+          unipileLive,
+          unipileNote,
+        });
+      }
+    }
 
     // 4. Fetch full email live from Unipile if we have a real message_id and Unipile credentials
     if (
@@ -974,6 +1145,17 @@ export const getCompanyEmailById = async (req, res, next) => {
                 mailRecord.body;
               mailRecord.body = fullText || mailRecord.body;
               if (data.subject) mailRecord.subject = data.subject;
+
+              // Cache full email in Upstash Redis for 1 hour (3600s)
+              await setCachedJson(
+                cacheKey,
+                {
+                  body: mailRecord.body,
+                  subject: mailRecord.subject,
+                  unipileLive,
+                },
+                3600
+              );
               break;
             }
           }
@@ -986,6 +1168,7 @@ export const getCompanyEmailById = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       email: mailRecord,
+      notes,
       source,
       unipileLive,
       unipileNote,
@@ -1093,6 +1276,32 @@ export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
             reply_status: 'received',
             raw_payload: item,
           });
+
+          // Invalidate cached parent/thread emails if this newly synced mail is a reply
+          const cleanSubject = subject.replace(/^(re|fwd):\s*/gi, '').trim();
+          const replyRef = item.in_reply_to || item.thread_id || null;
+          if (replyRef || cleanSubject) {
+            const relatedInbound = await db
+              .select({ id: inbound_emails.id, reply_status: inbound_emails.reply_status })
+              .from(inbound_emails)
+              .where(
+                and(
+                  or(eq(inbound_emails.company_id, company.id), eq(inbound_emails.user_id, company.user_id)),
+                  replyRef
+                    ? eq(inbound_emails.message_id, String(replyRef))
+                    : sql`LOWER(REGEXP_REPLACE(COALESCE(${inbound_emails.subject}, ''), '^(re|fwd):\\s*', '', 'gi')) = LOWER(${cleanSubject})`
+                )
+              )
+              .limit(20);
+
+            const keysToDelete = relatedInbound.flatMap((r) => [
+              `email:full:${company.id}:${r.id}:${r.reply_status || 'received'}`,
+              `email:full:${company.id}:${r.id}:received`,
+              `email:full:${company.id}:${r.id}:replied`,
+            ]);
+            await deleteCachedKeys(keysToDelete);
+          }
+
           syncedCount++;
         }
       } catch {
@@ -1113,6 +1322,71 @@ export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/companies/:companyId/emails/:mailId/notes
+ * Returns all internal comments/notes attached to an email.
+ */
+export const getCompanyEmailNotes = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const db = getDb();
+    const company = req.company;
+
+    const notes = await db
+      .select()
+      .from(email_notes)
+      .where(and(eq(email_notes.company_id, company.id), eq(email_notes.mail_id, mailId)))
+      .orderBy(asc(email_notes.created_at));
+
+    return res.status(200).json({
+      success: true,
+      notes,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * POST /api/companies/:companyId/emails/:mailId/notes
+ * Attaches an internal comment or note from any team member to an email.
+ */
+export const addCompanyEmailNote = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const { content, note_type = 'note' } = req.body;
+    const db = getDb();
+    const company = req.company;
+
+    if (!content || typeof content !== 'string' || content.trim().length === 0) {
+      return res.status(400).json({ success: false, error: 'Comment or note text is required.' });
+    }
+
+    const normalizedType = note_type === 'comment' ? 'comment' : 'note';
+
+    const [created] = await db
+      .insert(email_notes)
+      .values({
+        company_id: company.id,
+        mail_id: mailId,
+        author_id: req.user.id,
+        author_name: req.user.name || req.user.email?.split('@')[0] || 'Team Member',
+        author_email: req.user.email || '',
+        author_role: req.companyRole || req.user.role || 'employee',
+        note_type: normalizedType,
+        content: content.trim(),
+      })
+      .returning();
+
+    return res.status(201).json({
+      success: true,
+      note: created,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -1120,10 +1394,13 @@ export default {
   deleteCompanyMember,
   getCompanyTeams,
   createCompanyTeam,
+  updateCompanyTeam,
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
   getCompanyEmails,
   getCompanyEmailById,
   syncCompanyEmailsFromUnipile,
+  getCompanyEmailNotes,
+  addCompanyEmailNote,
 };

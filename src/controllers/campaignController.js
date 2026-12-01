@@ -4,10 +4,11 @@ import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
 import { ai_models } from '../models/aiModel.js';
 import { connected_emails } from '../models/connectedEmail.js';
 import { companies } from '../models/company.js';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { encryptKey, decryptKey, maskApiKey } from '../utils/crypto.js';
 import { executeAiModelInference } from '../services/aiInferenceService.js';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
+import { deleteCachedKeys } from '../services/redisCache.js';
 
 function generateCampaignWebhookToken() {
   return `cmp_${crypto.randomBytes(16).toString('hex')}`;
@@ -580,6 +581,30 @@ Based on the campaign instructions, formulate an email reply:`;
       error_message: errorMessage,
       raw_payload: payload,
     });
+
+    // Invalidate any cached thread emails for this company so new replies show immediately
+    if (campaign.company_id) {
+      const cleanSubject = (subject || '').replace(/^(re|fwd):\s*/gi, '').trim();
+      if (cleanSubject) {
+        const relatedLogs = await db
+          .select({ id: campaign_email_logs.id, reply_status: campaign_email_logs.reply_status })
+          .from(campaign_email_logs)
+          .where(
+            and(
+              eq(campaign_email_logs.campaign_id, campaign.id),
+              sql`LOWER(REGEXP_REPLACE(COALESCE(${campaign_email_logs.subject}, ''), '^(re|fwd):\\s*', '', 'gi')) = LOWER(${cleanSubject})`
+            )
+          )
+          .limit(20);
+
+        const keysToDelete = relatedLogs.flatMap((r) => [
+          `email:full:${campaign.company_id}:${r.id}:${r.reply_status || 'received'}`,
+          `email:full:${campaign.company_id}:${r.id}:received`,
+          `email:full:${campaign.company_id}:${r.id}:replied`,
+        ]);
+        await deleteCachedKeys(keysToDelete);
+      }
+    }
 
     return res.status(200).json({
       success: true,

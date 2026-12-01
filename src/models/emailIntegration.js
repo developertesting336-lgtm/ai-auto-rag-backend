@@ -67,4 +67,26 @@ export const inbound_emails = pgTable(
   ]
 );
 
+export const email_notes = pgTable(
+  'email_notes',
+  {
+    id: uuid('id').defaultRandom().primaryKey().notNull(),
+    company_id: uuid('company_id')
+      .notNull()
+      .references(() => companies.id, { onDelete: 'cascade' }),
+    mail_id: uuid('mail_id').notNull(),
+    author_id: uuid('author_id').notNull(),
+    author_name: varchar('author_name', { length: 255 }),
+    author_email: varchar('author_email', { length: 255 }),
+    author_role: varchar('author_role', { length: 50 }).default('employee').notNull(),
+    note_type: varchar('note_type', { length: 20 }).default('note').notNull(),
+    content: text('content').notNull(),
+    created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_email_notes_company_mail').on(table.company_id, table.mail_id),
+    index('idx_email_notes_created_at').on(table.created_at),
+  ]
+);
+
 export default email_integrations;

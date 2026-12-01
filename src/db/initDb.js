@@ -373,6 +373,7 @@ export const initDb = async () => {
     `);
     await query(`CREATE INDEX IF NOT EXISTS idx_teams_company_id ON teams(company_id);`);
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_teams_company_name_unique ON teams(company_id, LOWER(name));`);
+    await query(`ALTER TABLE teams ADD COLUMN IF NOT EXISTS reply_goal_minutes INTEGER;`);
 
     // 13. Team Members Assignment Table
     await query(`
@@ -417,6 +418,24 @@ export const initDb = async () => {
     await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS connected_email_address VARCHAR(255);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES companies(id) ON DELETE CASCADE;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+
+    // 14b. Email Internal Notes & Comments Table
+    await query(`
+      CREATE TABLE IF NOT EXISTS email_notes (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        mail_id UUID NOT NULL,
+        author_id UUID NOT NULL,
+        author_name VARCHAR(255),
+        author_email VARCHAR(255),
+        author_role VARCHAR(50) NOT NULL DEFAULT 'employee',
+        note_type VARCHAR(20) NOT NULL DEFAULT 'note',
+        content TEXT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_email_notes_company_mail ON email_notes(company_id, mail_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_email_notes_created_at ON email_notes(created_at);`);
 
     // 15. Unipile Accounts Table (Per-company Unipile credentials with KEYS_HASH encryption + SHA-256 hash)
     await query(`

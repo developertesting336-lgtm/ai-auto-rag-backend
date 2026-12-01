@@ -17,12 +17,15 @@ import {
   deleteCompanyMember,
   getCompanyTeams,
   createCompanyTeam,
+  updateCompanyTeam,
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
   getCompanyEmails,
   getCompanyEmailById,
   syncCompanyEmailsFromUnipile,
+  getCompanyEmailNotes,
+  addCompanyEmailNote,
 } from '../controllers/memberTeamController.js';
 import {
   getConnectedEmails,
@@ -78,6 +81,7 @@ router.delete('/:companyId/members/:memberId', requireCompanyRole('owner', 'admi
 // Teams & Team Member Assignment
 router.get('/:companyId/teams', requireCompanyRole('owner', 'admin', 'employee'), getCompanyTeams);
 router.post('/:companyId/teams', requireCompanyRole('owner', 'admin'), createCompanyTeam);
+router.put('/:companyId/teams/:teamId', requireCompanyRole('owner', 'admin'), updateCompanyTeam);
 router.delete('/:companyId/teams/:teamId', requireCompanyRole('owner', 'admin'), deleteCompanyTeam);
 router.post('/:companyId/teams/:teamId/members', requireCompanyRole('owner', 'admin'), assignTeamMembers);
 router.delete('/:companyId/teams/:teamId/members/:companyUserId', requireCompanyRole('owner', 'admin'), removeTeamMember);
@@ -86,6 +90,8 @@ router.delete('/:companyId/teams/:teamId/members/:companyUserId', requireCompany
 router.get('/:companyId/emails', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmails);
 router.post('/:companyId/emails/sync', requireCompanyRole('owner', 'admin', 'employee'), syncCompanyEmailsFromUnipile);
 router.get('/:companyId/emails/:mailId', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmailById);
+router.get('/:companyId/emails/:mailId/notes', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmailNotes);
+router.post('/:companyId/emails/:mailId/notes', requireCompanyRole('owner', 'admin', 'employee'), addCompanyEmailNote);
 
 // Connected Emails (Strictly Owner-only per company)
 router.get('/:companyId/connected-emails', requireCompanyRole('owner'), getConnectedEmails);
