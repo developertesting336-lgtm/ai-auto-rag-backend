@@ -464,6 +464,7 @@ export const initDb = async () => {
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_unipile_accounts_company_account_unique ON unipile_accounts(company_id, unipile_account_id);`);
     await query(`ALTER TABLE unipile_accounts ALTER COLUMN unipile_account_id DROP NOT NULL;`);
     await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS unipile_account_ref_id UUID REFERENCES unipile_accounts(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
 
     // 16. Refresh Tokens Table (3-Day Revocable Refresh Tokens with Rotation & Family Tracking)
     await query(`

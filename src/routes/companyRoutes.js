@@ -21,6 +21,8 @@ import {
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
+  assignTeamEmails,
+  removeTeamEmail,
   getCompanyEmails,
   getCompanyEmailById,
   syncCompanyEmailsFromUnipile,
@@ -86,6 +88,8 @@ router.put('/:companyId/teams/:teamId', requireCompanyRole('owner', 'admin'), up
 router.delete('/:companyId/teams/:teamId', requireCompanyRole('owner', 'admin'), deleteCompanyTeam);
 router.post('/:companyId/teams/:teamId/members', requireCompanyRole('owner', 'admin'), assignTeamMembers);
 router.delete('/:companyId/teams/:teamId/members/:companyUserId', requireCompanyRole('owner', 'admin'), removeTeamMember);
+router.post('/:companyId/teams/:teamId/emails', requireCompanyRole('owner', 'admin'), assignTeamEmails);
+router.delete('/:companyId/teams/:teamId/emails/:connectedEmailId', requireCompanyRole('owner', 'admin'), removeTeamEmail);
 
 // Company & Team Incoming Mails (Accessible to owner, admin, and employee)
 router.get('/:companyId/emails', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmails);

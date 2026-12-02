@@ -13,6 +13,7 @@ const safeConnectedEmailSelect = {
   company_id: connected_emails.company_id,
   user_id: connected_emails.user_id,
   unipile_account_ref_id: connected_emails.unipile_account_ref_id,
+  team_id: connected_emails.team_id,
   label: connected_emails.label,
   email_address: connected_emails.email_address,
   provider: connected_emails.provider,

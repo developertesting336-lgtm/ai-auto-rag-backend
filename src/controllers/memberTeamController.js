@@ -433,22 +433,35 @@ export const getCompanyTeams = async (req, res, next) => {
 
     const teamIds = companyTeams.map((t) => t.id);
     const membersByTeam = new Map();
+    const emailsByTeam = new Map();
 
     if (teamIds.length > 0) {
-      const assignments = await db
-        .select({
-          team_id: team_members.team_id,
-          role_in_team: team_members.role_in_team,
-          assigned_at: team_members.assigned_at,
-          member_id: company_users.id,
-          name: company_users.name,
-          email: company_users.email,
-          role: company_users.role,
-          status: company_users.status,
-        })
-        .from(team_members)
-        .innerJoin(company_users, eq(team_members.company_user_id, company_users.id))
-        .where(inArray(team_members.team_id, teamIds));
+      const [assignments, teamEmails] = await Promise.all([
+        db
+          .select({
+            team_id: team_members.team_id,
+            role_in_team: team_members.role_in_team,
+            assigned_at: team_members.assigned_at,
+            member_id: company_users.id,
+            name: company_users.name,
+            email: company_users.email,
+            role: company_users.role,
+            status: company_users.status,
+          })
+          .from(team_members)
+          .innerJoin(company_users, eq(team_members.company_user_id, company_users.id))
+          .where(inArray(team_members.team_id, teamIds)),
+        db
+          .select({
+            id: connected_emails.id,
+            team_id: connected_emails.team_id,
+            label: connected_emails.label,
+            email_address: connected_emails.email_address,
+            unipile_account_id: connected_emails.unipile_account_id,
+          })
+          .from(connected_emails)
+          .where(inArray(connected_emails.team_id, teamIds)),
+      ]);
 
       for (const row of assignments) {
         const list = membersByTeam.get(row.team_id) || [];
@@ -463,11 +476,24 @@ export const getCompanyTeams = async (req, res, next) => {
         });
         membersByTeam.set(row.team_id, list);
       }
+
+      for (const ce of teamEmails) {
+        if (!ce.team_id) continue;
+        const list = emailsByTeam.get(ce.team_id) || [];
+        list.push({
+          id: ce.id,
+          label: ce.label,
+          email_address: ce.email_address,
+          unipile_account_id: ce.unipile_account_id,
+        });
+        emailsByTeam.set(ce.team_id, list);
+      }
     }
 
     let enrichedTeams = companyTeams.map((t) => ({
       ...t,
       members: membersByTeam.get(t.id) || [],
+      connected_emails: emailsByTeam.get(t.id) || [],
     }));
 
     // Employees should only see teams they are assigned to
@@ -1284,6 +1310,7 @@ export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
           unipile_account_id: ce.unipile_account_id,
           unipile_dsn: ce.unipile_dsn || 'https://api.unipile.com',
           api_key_encrypted: ce.unipile_api_key_encrypted,
+          team_id: ce.team_id || null,
         });
       }
     }
@@ -1293,6 +1320,7 @@ export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
           unipile_account_id: ua.unipile_account_id,
           unipile_dsn: ua.unipile_dsn,
           api_key_encrypted: ua.api_key_encrypted,
+          team_id: null,
         });
       }
     }
@@ -1374,6 +1402,7 @@ export const syncCompanyEmailsFromUnipile = async (req, res, next) => {
           await db.insert(inbound_emails).values({
             user_id: company.user_id,
             company_id: company.id,
+            team_id: acc.team_id || null,
             account_id: acc.unipile_account_id,
             message_id: String(messageId),
             from_email: fromEmail,
@@ -1615,6 +1644,90 @@ export const assignCompanyEmail = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/companies/:companyId/teams/:teamId/emails
+ * Assign one or more connected_emails to a team so incoming emails land in that team's inbox.
+ */
+export const assignTeamEmails = async (req, res, next) => {
+  try {
+    const { teamId } = req.params;
+    const { connected_email_ids } = req.body;
+    const db = getDb();
+    const company = req.company;
+
+    const idsToAssign = Array.isArray(connected_email_ids) ? connected_email_ids.filter(Boolean) : [];
+    if (idsToAssign.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide at least one connected_email_id to assign.',
+      });
+    }
+
+    const [team] = await db
+      .select()
+      .from(teams)
+      .where(and(eq(teams.id, teamId), eq(teams.company_id, company.id)))
+      .limit(1);
+
+    if (!team) {
+      return res.status(404).json({ success: false, error: 'Team not found in this company.' });
+    }
+
+    await db
+      .update(connected_emails)
+      .set({ team_id: team.id, updated_at: new Date() })
+      .where(and(eq(connected_emails.company_id, company.id), inArray(connected_emails.id, idsToAssign)));
+
+    await invalidateMemberTeamCaches(company.id);
+    await deleteCachedKeys([`dash:connected_emails:${company.id}`]);
+
+    return res.status(200).json({
+      success: true,
+      message: `Assigned ${idsToAssign.length} connected email${idsToAssign.length === 1 ? '' : 's'} to "${team.name}".`,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * DELETE /api/companies/:companyId/teams/:teamId/emails/:connectedEmailId
+ * Unassign a connected email from a team.
+ */
+export const removeTeamEmail = async (req, res, next) => {
+  try {
+    const { teamId, connectedEmailId } = req.params;
+    const db = getDb();
+    const company = req.company;
+
+    const [updated] = await db
+      .update(connected_emails)
+      .set({ team_id: null, updated_at: new Date() })
+      .where(
+        and(
+          eq(connected_emails.id, connectedEmailId),
+          eq(connected_emails.company_id, company.id),
+          eq(connected_emails.team_id, teamId)
+        )
+      )
+      .returning({ id: connected_emails.id });
+
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Connected email is not assigned to this team.' });
+    }
+
+    await invalidateMemberTeamCaches(company.id);
+    await deleteCachedKeys([`dash:connected_emails:${company.id}`]);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Connected email removed from team.',
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -1626,6 +1739,8 @@ export default {
   deleteCompanyTeam,
   assignTeamMembers,
   removeTeamMember,
+  assignTeamEmails,
+  removeTeamEmail,
   getCompanyEmails,
   getCompanyEmailById,
   syncCompanyEmailsFromUnipile,

@@ -347,28 +347,36 @@ export const handleWebhook = async (req, res) => {
 
     if (resolvedAccountId) {
       const [connEmail] = await db
-        .select({ id: connected_emails.id, company_id: connected_emails.company_id })
+        .select({
+          id: connected_emails.id,
+          company_id: connected_emails.company_id,
+          team_id: connected_emails.team_id,
+        })
         .from(connected_emails)
         .where(eq(connected_emails.unipile_account_id, resolvedAccountId))
         .limit(1);
 
       if (connEmail) {
         resolvedCompanyId = connEmail.company_id;
-        const [linkedCampaign] = await db
-          .select({ team_id: email_campaigns.team_id })
-          .from(email_campaigns)
-          .where(
-            and(
-              or(
-                eq(email_campaigns.connected_email_id, connEmail.id),
-                eq(email_campaigns.unipile_account_id, resolvedAccountId)
-              ),
-              eq(email_campaigns.status, 'active')
+        if (connEmail.team_id) {
+          resolvedTeamId = connEmail.team_id;
+        } else {
+          const [linkedCampaign] = await db
+            .select({ team_id: email_campaigns.team_id })
+            .from(email_campaigns)
+            .where(
+              and(
+                or(
+                  eq(email_campaigns.connected_email_id, connEmail.id),
+                  eq(email_campaigns.unipile_account_id, resolvedAccountId)
+                ),
+                eq(email_campaigns.status, 'active')
+              )
             )
-          )
-          .limit(1);
-        if (linkedCampaign?.team_id) {
-          resolvedTeamId = linkedCampaign.team_id;
+            .limit(1);
+          if (linkedCampaign?.team_id) {
+            resolvedTeamId = linkedCampaign.team_id;
+          }
         }
       }
     }

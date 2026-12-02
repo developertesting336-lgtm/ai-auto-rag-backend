@@ -11,6 +11,7 @@ import { sql } from 'drizzle-orm';
 import { companies } from './company.js';
 import { users } from './user.js';
 import { unipile_accounts } from './unipileAccount.js';
+import { teams } from './team.js';
 
 export const connected_emails = pgTable(
   'connected_emails',
@@ -23,6 +24,7 @@ export const connected_emails = pgTable(
     unipile_account_ref_id: uuid('unipile_account_ref_id').references(() => unipile_accounts.id, {
       onDelete: 'set null',
     }),
+    team_id: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
     label: varchar('label', { length: 255 }),
     email_address: varchar('email_address', { length: 255 }).notNull(),
     provider: varchar('provider', { length: 50 }).default('unipile').notNull(),
