@@ -418,6 +418,12 @@ export const initDb = async () => {
     await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS connected_email_address VARCHAR(255);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES companies(id) ON DELETE CASCADE;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
+    await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
+    await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
+    await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
 
     // 14b. Email Internal Notes & Comments Table
     await query(`
@@ -456,6 +462,7 @@ export const initDb = async () => {
     `);
     await query(`CREATE INDEX IF NOT EXISTS idx_unipile_accounts_company_id ON unipile_accounts(company_id);`);
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_unipile_accounts_company_account_unique ON unipile_accounts(company_id, unipile_account_id);`);
+    await query(`ALTER TABLE unipile_accounts ALTER COLUMN unipile_account_id DROP NOT NULL;`);
     await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS unipile_account_ref_id UUID REFERENCES unipile_accounts(id) ON DELETE SET NULL;`);
 
     // 16. Refresh Tokens Table (3-Day Revocable Refresh Tokens with Rotation & Family Tracking)

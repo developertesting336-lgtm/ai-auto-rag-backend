@@ -10,12 +10,22 @@ import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { uploadFileToR2, deleteFileFromR2, downloadFileFromR2 } from '../services/r2Service.js';
 import { extractTextFromPdf, chunkText, generateEmbeddings } from '../services/embeddingService.js';
 import { upsertPolicyVectors, deletePolicyVectors, deleteCompanyVectors, fetchPolicyChunksFromPinecone } from '../services/pineconeService.js';
+import { getCachedJson, setCachedJson, deleteCachedByPattern } from '../services/redisCache.js';
 
 /**
  * Company & Policy Document Controller
  */
 export const getMyCompany = async (req, res, next) => {
   try {
+    const cacheKey = `dash:companies:${req.user.accountType || 'user'}:${req.user.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.companies)) {
+      return res.status(200).json({
+        ...cached,
+        cached: true,
+      });
+    }
+
     const db = getDb();
     let userCompanies = [];
 
@@ -79,13 +89,17 @@ export const getMyCompany = async (req, res, next) => {
       }
     }
 
-    return res.status(200).json({
+    const payload = {
       success: true,
       company: userCompanies[0] || null,
       companies: userCompanies,
       pineconeConfigured: Boolean(process.env.PINECONE_API_KEY),
       r2Configured: Boolean(process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY),
-    });
+    };
+
+    await setCachedJson(cacheKey, payload, 3600);
+
+    return res.status(200).json(payload);
   } catch (err) {
     next(err);
   }
@@ -142,6 +156,8 @@ export const createCompany = async (req, res, next) => {
       console.warn('[createCompany] Could not sync owner into company_users:', syncErr.message);
     }
 
+    await deleteCachedByPattern('dash:companies:*');
+
     return res.status(201).json({
       success: true,
       message: 'Company created successfully.',
@@ -173,6 +189,8 @@ export const updateCompany = async (req, res, next) => {
     if (!updated) {
       return res.status(404).json({ success: false, error: 'Company not found or unauthorized.' });
     }
+
+    await deleteCachedByPattern('dash:companies:*');
 
     return res.status(200).json({
       success: true,
@@ -443,6 +461,7 @@ export const deleteCompany = async (req, res, next) => {
 
     // Purge any remaining vectors scoped to this company
     await deleteCompanyVectors(id).catch(() => {});
+    await deleteCachedByPattern('dash:companies:*');
 
     // Delete company (cascades policies and chatbot keys)
     await db.delete(companies).where(eq(companies.id, id));

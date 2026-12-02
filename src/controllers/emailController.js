@@ -1,8 +1,13 @@
 import crypto from 'crypto';
 import { getDb } from '../db/drizzle.js';
 import { email_integrations, inbound_emails } from '../models/emailIntegration.js';
-import { eq, and, desc } from 'drizzle-orm';
+import { connected_emails } from '../models/connectedEmail.js';
+import { email_campaigns } from '../models/campaign.js';
+import { companies } from '../models/company.js';
+import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
+import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
+import { deleteCachedKeys } from '../services/redisCache.js';
 
 /**
  * Generate a cryptographically secure unique webhook token
@@ -27,9 +32,19 @@ export const getUnipileSettings = async (req, res, next) => {
       .where(and(eq(email_integrations.user_id, req.user.id), eq(email_integrations.provider, 'unipile')))
       .limit(1);
 
-    // If user has no record or missing webhook_token, auto-generate one
+    // If user has no record or missing webhook_token, auto-generate a unique one and store in DB
     if (!settings) {
-      const token = generateWebhookToken();
+      let token = generateWebhookToken();
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const [dup] = await db
+          .select({ id: email_integrations.id })
+          .from(email_integrations)
+          .where(eq(email_integrations.webhook_token, token))
+          .limit(1);
+        if (!dup) break;
+        token = generateWebhookToken();
+      }
+      const generatedUrl = `${baseUrl}/api/email/webhook/${token}`;
       const [created] = await db
         .insert(email_integrations)
         .values({
@@ -37,15 +52,28 @@ export const getUnipileSettings = async (req, res, next) => {
           provider: 'unipile',
           api_key: '',
           webhook_token: token,
+          webhook_url: generatedUrl,
           is_active: true,
         })
         .returning();
       settings = created;
-    } else if (!settings.webhook_token) {
-      const token = generateWebhookToken();
+    } else if (!settings.webhook_token || !settings.webhook_url) {
+      let token = settings.webhook_token || generateWebhookToken();
+      if (!settings.webhook_token) {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const [dup] = await db
+            .select({ id: email_integrations.id })
+            .from(email_integrations)
+            .where(eq(email_integrations.webhook_token, token))
+            .limit(1);
+          if (!dup) break;
+          token = generateWebhookToken();
+        }
+      }
+      const generatedUrl = `${baseUrl}/api/email/webhook/${token}`;
       const [updated] = await db
         .update(email_integrations)
-        .set({ webhook_token: token })
+        .set({ webhook_token: token, webhook_url: generatedUrl, updated_at: new Date() })
         .where(eq(email_integrations.id, settings.id))
         .returning();
       settings = updated;
@@ -282,51 +310,158 @@ export const handleWebhook = async (req, res) => {
       });
     }
 
-    // Extract email data from Unipile mail_received event
+    // Extract email data from Unipile v2 / v1 mail_received event
     const emailData = payload.data || payload;
     let fromEmail = '';
     let fromName = '';
 
-    if (typeof emailData.from === 'object' && emailData.from !== null) {
-      fromEmail = emailData.from.email || emailData.from.identifier || emailData.from.address || '';
-      fromName = emailData.from.name || emailData.from.display_name || '';
-    } else if (typeof emailData.from === 'string') {
-      const match = emailData.from.match(/^(.*?)\s*<(.+?)>$/);
+    const rawFrom = emailData.from_attendee || emailData.from;
+    if (typeof rawFrom === 'object' && rawFrom !== null) {
+      fromEmail = rawFrom.identifier || rawFrom.email || rawFrom.address || '';
+      fromName = rawFrom.display_name || rawFrom.name || '';
+    } else if (typeof rawFrom === 'string') {
+      const match = rawFrom.match(/^(.*?)\s*<(.+?)>$/);
       if (match) {
         fromName = match[1].trim();
         fromEmail = match[2].trim();
       } else {
-        fromEmail = emailData.from.trim();
+        fromEmail = rawFrom.trim();
       }
     }
 
-    const toEmail = Array.isArray(emailData.to)
-      ? emailData.to.map((t) => (typeof t === 'object' && t !== null ? t.email || t.identifier || t.address : t)).join(', ')
-      : (emailData.to || '');
+    const rawTo = emailData.to_attendees || emailData.to;
+    const toEmail = Array.isArray(rawTo)
+      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email || t.address : t)).join(', ')
+      : (rawTo || '');
 
     const subject = emailData.subject || 'No Subject';
-    const body = emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
-    const plainText = body.replace(/<[^>]*>?/gm, '').trim();
+    const body = emailData.plain_text || emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
+    const plainText = String(body).replace(/<[^>]*>?/gm, '').trim();
     const snippet = emailData.snippet || (plainText ? plainText.slice(0, 180) : '');
-    const messageId = emailData.id || emailData.message_id || payload.id || null;
+    const messageId = emailData.email_id || emailData.id || emailData.message_id || payload.email_id || payload.id || null;
+    const resolvedAccountId = accountId ? String(accountId).trim() : (integration.account_id || null);
 
-    // Store inbound email event in database
+    // Resolve company_id and team_id from connected_emails / email_campaigns / companies
+    let resolvedCompanyId = null;
+    let resolvedTeamId = null;
+
+    if (resolvedAccountId) {
+      const [connEmail] = await db
+        .select({ id: connected_emails.id, company_id: connected_emails.company_id })
+        .from(connected_emails)
+        .where(eq(connected_emails.unipile_account_id, resolvedAccountId))
+        .limit(1);
+
+      if (connEmail) {
+        resolvedCompanyId = connEmail.company_id;
+        const [linkedCampaign] = await db
+          .select({ team_id: email_campaigns.team_id })
+          .from(email_campaigns)
+          .where(
+            and(
+              or(
+                eq(email_campaigns.connected_email_id, connEmail.id),
+                eq(email_campaigns.unipile_account_id, resolvedAccountId)
+              ),
+              eq(email_campaigns.status, 'active')
+            )
+          )
+          .limit(1);
+        if (linkedCampaign?.team_id) {
+          resolvedTeamId = linkedCampaign.team_id;
+        }
+      }
+    }
+
+    if (!resolvedCompanyId) {
+      const [ownerCompany] = await db
+        .select({ id: companies.id })
+        .from(companies)
+        .where(eq(companies.user_id, integration.user_id))
+        .orderBy(desc(companies.created_at))
+        .limit(1);
+      if (ownerCompany) resolvedCompanyId = ownerCompany.id;
+    }
+
+    // Deduplicate if Unipile retries the same webhook event
+    if (messageId) {
+      const [existingMail] = await db
+        .select({ id: inbound_emails.id })
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.user_id, integration.user_id),
+            eq(inbound_emails.message_id, String(messageId))
+          )
+        )
+        .limit(1);
+
+      if (existingMail) {
+        return res.status(200).json({
+          success: true,
+          received: true,
+          duplicate: true,
+          emailId: existingMail.id,
+        });
+      }
+    }
+
+    const aiTag = await classifyEmailTagWithOwnerAi({
+      db,
+      ownerUserId: integration.user_id,
+      subject,
+      fromEmail,
+      fromName,
+      bodyPreview: snippet || plainText,
+    });
+
+    // Store inbound email event in database (short preview + metadata; full email fetched & cached on open)
     const [savedInbound] = await db
       .insert(inbound_emails)
       .values({
         user_id: integration.user_id,
-        account_id: accountId || integration.account_id || null,
-        message_id: messageId,
+        company_id: resolvedCompanyId,
+        team_id: resolvedTeamId,
+        account_id: resolvedAccountId,
+        message_id: messageId ? String(messageId) : null,
         from_email: fromEmail,
         from_name: fromName,
         to_email: toEmail,
         subject: subject,
         snippet: snippet,
-        body: body,
+        body: '',
+        tag: aiTag,
         reply_status: 'received',
         raw_payload: payload,
       })
       .returning();
+
+    // Invalidate cached thread emails if this incoming mail is a reply
+    if (resolvedCompanyId) {
+      const cleanSubject = subject.replace(/^(re|fwd):\s*/gi, '').trim();
+      const replyRef = emailData.in_reply_to || emailData.thread_id || null;
+      if (replyRef || cleanSubject) {
+        const relatedInbound = await db
+          .select({ id: inbound_emails.id, reply_status: inbound_emails.reply_status })
+          .from(inbound_emails)
+          .where(
+            and(
+              eq(inbound_emails.company_id, resolvedCompanyId),
+              replyRef
+                ? eq(inbound_emails.message_id, String(replyRef))
+                : sql`LOWER(REGEXP_REPLACE(COALESCE(${inbound_emails.subject}, ''), '^(re|fwd):\\s*', '', 'gi')) = LOWER(${cleanSubject})`
+            )
+          )
+          .limit(20);
+
+        const keysToDelete = relatedInbound.flatMap((r) => [
+          `email:full:${resolvedCompanyId}:${r.id}:${r.reply_status || 'received'}`,
+          `email:full:${resolvedCompanyId}:${r.id}:received`,
+          `email:full:${resolvedCompanyId}:${r.id}:replied`,
+        ]);
+        await deleteCachedKeys(keysToDelete);
+      }
+    }
 
     console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
 

@@ -3,6 +3,8 @@ import { getDb } from '../db/drizzle.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { connected_emails } from '../models/connectedEmail.js';
 import { encryptKey, decryptKey, maskApiKey } from '../utils/crypto.js';
+import { fetchUnipileEmailsList, normalizeUnipileBaseUrl } from '../services/unipileService.js';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
 import { eq, and, desc, ne } from 'drizzle-orm';
 
 const safeUnipileSelect = {
@@ -27,12 +29,24 @@ function hashApiKey(rawKey) {
  */
 export const getUnipileAccounts = async (req, res, next) => {
   try {
+    const cacheKey = `dash:unipile_accounts:${req.company.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.unipileAccounts)) {
+      return res.status(200).json({
+        success: true,
+        unipileAccounts: cached.unipileAccounts,
+        cached: true,
+      });
+    }
+
     const db = getDb();
     const accounts = await db
       .select(safeUnipileSelect)
       .from(unipile_accounts)
       .where(eq(unipile_accounts.company_id, req.company.id))
       .orderBy(desc(unipile_accounts.created_at));
+
+    await setCachedJson(cacheKey, { unipileAccounts: accounts }, 3600);
 
     return res.status(200).json({
       success: true,
@@ -49,13 +63,10 @@ export const getUnipileAccounts = async (req, res, next) => {
  */
 export const addUnipileAccount = async (req, res, next) => {
   try {
-    const { account_name, unipile_account_id, unipile_dsn, unipile_api_key } = req.body;
+    const { account_name, unipile_account_id = '', unipile_dsn, unipile_api_key } = req.body;
 
     if (!account_name || !account_name.trim()) {
       return res.status(400).json({ success: false, error: 'Account label / name is required.' });
-    }
-    if (!unipile_account_id || !unipile_account_id.trim()) {
-      return res.status(400).json({ success: false, error: 'Unipile Account ID is required.' });
     }
     if (!unipile_dsn || !unipile_dsn.trim()) {
       return res.status(400).json({
@@ -68,26 +79,30 @@ export const addUnipileAccount = async (req, res, next) => {
     }
 
     const db = getDb();
-    const trimmedAccountId = unipile_account_id.trim();
+    const trimmedAccountId = typeof unipile_account_id === 'string' && unipile_account_id.trim()
+      ? unipile_account_id.trim()
+      : null;
     const trimmedDsn = unipile_dsn.trim().replace(/\/+$/, '');
     const trimmedKey = unipile_api_key.trim();
 
-    const [existing] = await db
-      .select({ id: unipile_accounts.id })
-      .from(unipile_accounts)
-      .where(
-        and(
-          eq(unipile_accounts.company_id, req.company.id),
-          eq(unipile_accounts.unipile_account_id, trimmedAccountId)
+    if (trimmedAccountId) {
+      const [existing] = await db
+        .select({ id: unipile_accounts.id })
+        .from(unipile_accounts)
+        .where(
+          and(
+            eq(unipile_accounts.company_id, req.company.id),
+            eq(unipile_accounts.unipile_account_id, trimmedAccountId)
+          )
         )
-      )
-      .limit(1);
+        .limit(1);
 
-    if (existing) {
-      return res.status(409).json({
-        success: false,
-        error: `Unipile Account ID "${trimmedAccountId}" is already added to this company.`,
-      });
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          error: `Unipile Account ID "${trimmedAccountId}" is already added to this company.`,
+        });
+      }
     }
 
     const encryptedKey = encryptKey(trimmedKey);
@@ -109,6 +124,8 @@ export const addUnipileAccount = async (req, res, next) => {
         status: 'active',
       })
       .returning(safeUnipileSelect);
+
+    await deleteCachedKeys([`dash:unipile_accounts:${req.company.id}`]);
 
     return res.status(201).json({
       success: true,
@@ -145,38 +162,52 @@ export const testUnipileAccount = async (req, res, next) => {
     }
 
     const dsn = account.unipile_dsn.replace(/\/+$/, '');
-    const testUrl = `${dsn}/api/v1/emails?account_id=${encodeURIComponent(account.unipile_account_id)}&limit=1`;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
 
     try {
-      const uniRes = await fetch(testUrl, {
-        headers: {
-          'X-API-KEY': plainKey,
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
+      if (account.unipile_account_id) {
+        const result = await fetchUnipileEmailsList({
+          dsn,
+          apiKey: plainKey,
+          accountId: account.unipile_account_id,
+          limit: 1,
+        });
 
+        if (!result.ok) {
+          return res.status(400).json({
+            success: false,
+            error: `Unipile returned HTTP ${result.status}: ${String(result.errorText || '').slice(0, 200)}`,
+          });
+        }
+
+        const count = Array.isArray(result.data?.items) ? result.data.items.length : 0;
+        return res.status(200).json({
+          success: true,
+          message: `Connected to Unipile v2! Verified mail fetch/send access (${count} sample email checked).`,
+        });
+      }
+
+      const baseUrl = normalizeUnipileBaseUrl(dsn);
+      let uniRes = await fetch(`${baseUrl}/v2/accounts`, {
+        headers: { 'X-API-KEY': plainKey, Accept: 'application/json' },
+      });
+      if (uniRes.status === 404) {
+        uniRes = await fetch(`${baseUrl}/api/v1/accounts`, {
+          headers: { 'X-API-KEY': plainKey, Accept: 'application/json' },
+        });
+      }
       if (!uniRes.ok) {
-        const errText = await uniRes.text();
+        const errText = await uniRes.text().catch(() => '');
         return res.status(400).json({
           success: false,
           error: `Unipile returned HTTP ${uniRes.status}: ${errText.slice(0, 200)}`,
         });
       }
 
-      const data = await uniRes.json();
-      const count = Array.isArray(data?.items) ? data.items.length : 0;
-
       return res.status(200).json({
         success: true,
-        message: `Connected to Unipile! Verified mail fetch/send access (${count} sample email checked).`,
+        message: 'Connected to Unipile v2! API key and DSN verified.',
       });
     } catch (fetchErr) {
-      clearTimeout(timeoutId);
       return res.status(400).json({
         success: false,
         error: `Could not reach Unipile DSN (${dsn}): ${fetchErr.message}`,
@@ -267,6 +298,11 @@ export const updateUnipileAccount = async (req, res, next) => {
         );
     }
 
+    await deleteCachedKeys([
+      `dash:unipile_accounts:${req.company.id}`,
+      `dash:connected_emails:${req.company.id}`,
+    ]);
+
     return res.status(200).json({
       success: true,
       message: `Unipile account "${updated.account_name}" updated.`,
@@ -293,6 +329,11 @@ export const deleteUnipileAccount = async (req, res, next) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Unipile account not found.' });
     }
+
+    await deleteCachedKeys([
+      `dash:unipile_accounts:${req.company.id}`,
+      `dash:connected_emails:${req.company.id}`,
+    ]);
 
     return res.status(200).json({
       success: true,

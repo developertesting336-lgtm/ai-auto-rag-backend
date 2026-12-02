@@ -7,8 +7,10 @@ import { companies } from '../models/company.js';
 import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { encryptKey, decryptKey, maskApiKey } from '../utils/crypto.js';
 import { executeAiModelInference } from '../services/aiInferenceService.js';
+import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
+import { sendUnipileEmail } from '../services/unipileService.js';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
-import { deleteCachedKeys } from '../services/redisCache.js';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
 
 function generateCampaignWebhookToken() {
   return `cmp_${crypto.randomBytes(16).toString('hex')}`;
@@ -25,6 +27,16 @@ function getBaseUrl(req) {
  */
 export const getCampaigns = async (req, res, next) => {
   try {
+    const cacheKey = `dash:campaigns:${req.user.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.campaigns)) {
+      return res.status(200).json({
+        success: true,
+        campaigns: cached.campaigns,
+        cached: true,
+      });
+    }
+
     const db = getDb();
     const baseUrl = getBaseUrl(req);
 
@@ -60,6 +72,8 @@ export const getCampaigns = async (req, res, next) => {
       ...c,
       webhook_url: `${baseUrl}/api/campaigns/webhook/${c.webhook_token}`,
     }));
+
+    await setCachedJson(cacheKey, { campaigns: enriched }, 3600);
 
     return res.status(200).json({
       success: true,
@@ -188,6 +202,8 @@ export const createCampaign = async (req, res, next) => {
         total_replied: 0,
       })
       .returning();
+
+    await deleteCachedKeys([`dash:campaigns:${req.user.id}`]);
 
     return res.status(201).json({
       success: true,
@@ -353,6 +369,8 @@ export const updateCampaign = async (req, res, next) => {
       .where(and(eq(email_campaigns.id, id), eq(email_campaigns.user_id, req.user.id)))
       .returning();
 
+    await deleteCachedKeys([`dash:campaigns:${req.user.id}`]);
+
     return res.status(200).json({
       success: true,
       message: 'Campaign updated successfully.',
@@ -382,6 +400,8 @@ export const deleteCampaign = async (req, res, next) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Campaign not found.' });
     }
+
+    await deleteCachedKeys([`dash:campaigns:${req.user.id}`]);
 
     return res.status(200).json({
       success: true,
@@ -433,33 +453,35 @@ export const handleCampaignWebhook = async (req, res) => {
       });
     }
 
-    // Extract email data
+    // Extract email data (supports both Unipile v2 and v1 webhook payloads)
     const emailData = payload.data || payload;
     let fromEmail = '';
     let fromName = '';
 
-    if (typeof emailData.from === 'object' && emailData.from !== null) {
-      fromEmail = emailData.from.email || emailData.from.identifier || emailData.from.address || '';
-      fromName = emailData.from.name || emailData.from.display_name || '';
-    } else if (typeof emailData.from === 'string') {
-      const match = emailData.from.match(/^(.*?)\s*<(.+?)>$/);
+    const rawFrom = emailData.from_attendee || emailData.from;
+    if (typeof rawFrom === 'object' && rawFrom !== null) {
+      fromEmail = rawFrom.identifier || rawFrom.email || rawFrom.address || '';
+      fromName = rawFrom.display_name || rawFrom.name || '';
+    } else if (typeof rawFrom === 'string') {
+      const match = rawFrom.match(/^(.*?)\s*<(.+?)>$/);
       if (match) {
         fromName = match[1].trim();
         fromEmail = match[2].trim();
       } else {
-        fromEmail = emailData.from.trim();
+        fromEmail = rawFrom.trim();
       }
     }
 
-    const toEmail = Array.isArray(emailData.to)
-      ? emailData.to.map((t) => (typeof t === 'object' && t !== null ? t.email || t.identifier : t)).join(', ')
-      : (emailData.to || '');
+    const rawTo = emailData.to_attendees || emailData.to;
+    const toEmail = Array.isArray(rawTo)
+      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email : t)).join(', ')
+      : (rawTo || '');
 
     const subject = emailData.subject || 'No Subject';
-    const rawBody = emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
+    const rawBody = emailData.plain_text || emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
     const plainText = rawBody.replace(/<[^>]*>?/gm, '').trim();
     const snippet = plainText ? plainText.slice(0, 180) : '';
-    const messageId = emailData.id || emailData.message_id || payload.id || null;
+    const messageId = emailData.email_id || emailData.id || emailData.message_id || payload.email_id || payload.id || null;
 
     // Increment received counter
     await db
@@ -522,26 +544,18 @@ Based on the campaign instructions, formulate an email reply:`;
       const unipileAccountId = campaign.unipile_account_id;
 
       if (plainUnipileKey && unipileAccountId && fromEmail) {
-        const dsn = campaign.unipile_dsn || 'https://api.unipile.com';
-        const sendEndpoint = `${dsn.replace(/\/$/, '')}/api/v1/emails`;
-
-        const sendRes = await fetch(sendEndpoint, {
-          method: 'POST',
-          headers: {
-            'X-API-KEY': plainUnipileKey,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            account_id: unipileAccountId,
-            to: [{ email: fromEmail, name: fromName || fromEmail }],
-            subject: subject.startsWith('Re:') ? subject : `Re: ${subject}`,
-            body: aiGeneratedReply,
-            in_reply_to: messageId,
-          }),
+        const sendResult = await sendUnipileEmail({
+          dsn: campaign.unipile_dsn || 'https://api.unipile.com',
+          apiKey: plainUnipileKey,
+          accountId: unipileAccountId,
+          toEmail: fromEmail,
+          toName: fromName || fromEmail,
+          subject: subject.startsWith('Re:') ? subject : `Re: ${subject}`,
+          text: aiGeneratedReply,
+          replyToMessageId: messageId,
         });
 
-        if (sendRes.ok) {
+        if (sendResult.ok) {
           replyStatus = 'replied';
           await db
             .update(email_campaigns)
@@ -550,8 +564,7 @@ Based on the campaign instructions, formulate an email reply:`;
             })
             .where(eq(email_campaigns.id, campaign.id));
         } else {
-          const errData = await sendRes.json().catch(() => ({}));
-          errorMessage = `Unipile send returned HTTP ${sendRes.status}: ${JSON.stringify(errData)}`;
+          errorMessage = `Unipile send returned HTTP ${sendResult.status}: ${JSON.stringify(sendResult.errorData)}`;
           replyStatus = 'failed';
         }
       } else {
@@ -562,6 +575,15 @@ Based on the campaign instructions, formulate an email reply:`;
       errorMessage = aiErr.message;
       replyStatus = 'failed';
     }
+
+    const aiTag = await classifyEmailTagWithOwnerAi({
+      db,
+      ownerUserId: campaign.user_id,
+      subject,
+      fromEmail,
+      fromName,
+      bodyPreview: snippet || plainText,
+    });
 
     // Save log entry in campaign_email_logs
     await db.insert(campaign_email_logs).values({
@@ -575,12 +597,15 @@ Based on the campaign instructions, formulate an email reply:`;
       subject,
       snippet,
       body: plainText,
+      tag: aiTag,
       reply_status: replyStatus,
       ai_generated_reply: aiGeneratedReply,
       ai_model_used: `${provider}/${modelName}`,
       error_message: errorMessage,
       raw_payload: payload,
     });
+
+    await deleteCachedKeys([`dash:campaigns:${campaign.user_id}`]);
 
     // Invalidate any cached thread emails for this company so new replies show immediately
     if (campaign.company_id) {

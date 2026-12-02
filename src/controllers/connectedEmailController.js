@@ -3,6 +3,7 @@ import { connected_emails } from '../models/connectedEmail.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { email_campaigns } from '../models/campaign.js';
 import { encryptKey, maskApiKey } from '../utils/crypto.js';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
 import { eq, and, desc, ne, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -29,14 +30,25 @@ const safeConnectedEmailSelect = {
  */
 export const getConnectedEmails = async (req, res, next) => {
   try {
-    const db = getDb();
     const company = req.company;
+    const cacheKey = `dash:connected_emails:${company.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.connectedEmails)) {
+      return res.status(200).json({
+        success: true,
+        connectedEmails: cached.connectedEmails,
+        cached: true,
+      });
+    }
 
+    const db = getDb();
     const emails = await db
       .select(safeConnectedEmailSelect)
       .from(connected_emails)
       .where(eq(connected_emails.company_id, company.id))
       .orderBy(desc(connected_emails.created_at));
+
+    await setCachedJson(cacheKey, { connectedEmails: emails }, 3600);
 
     return res.status(200).json({
       success: true,
@@ -97,7 +109,13 @@ export const addConnectedEmail = async (req, res, next) => {
       }
 
       resolvedRefId = uniAcc.id;
-      resolvedAccountId = uniAcc.unipile_account_id;
+      resolvedAccountId = resolvedAccountId || uniAcc.unipile_account_id || '';
+      if (!resolvedAccountId) {
+        return res.status(400).json({
+          success: false,
+          error: 'Unipile Account ID (acc_...) is required for this email.',
+        });
+      }
       resolvedDsn = uniAcc.unipile_dsn;
       encryptedKey = uniAcc.api_key_encrypted;
       keyHint = uniAcc.api_key_hint;
@@ -153,6 +171,8 @@ export const addConnectedEmail = async (req, res, next) => {
       })
       .returning(safeConnectedEmailSelect);
 
+    await deleteCachedKeys([`dash:connected_emails:${company.id}`]);
+
     return res.status(201).json({
       success: true,
       message: `Connected email "${created.email_address}" linked successfully.`,
@@ -170,7 +190,7 @@ export const addConnectedEmail = async (req, res, next) => {
 export const updateConnectedEmail = async (req, res, next) => {
   try {
     const { emailId } = req.params;
-    const { label, email_address, unipile_account_ref_id, status } = req.body;
+    const { label, email_address, unipile_account_ref_id, unipile_account_id, status } = req.body;
     const db = getDb();
     const company = req.company;
 
@@ -234,10 +254,16 @@ export const updateConnectedEmail = async (req, res, next) => {
       }
 
       updates.unipile_account_ref_id = uniAcc.id;
-      updates.unipile_account_id = uniAcc.unipile_account_id;
+      if (uniAcc.unipile_account_id && !unipile_account_id) {
+        updates.unipile_account_id = uniAcc.unipile_account_id;
+      }
       updates.unipile_dsn = uniAcc.unipile_dsn;
       updates.unipile_api_key_encrypted = uniAcc.api_key_encrypted;
       updates.unipile_key_hint = uniAcc.api_key_hint;
+    }
+
+    if (typeof unipile_account_id === 'string' && unipile_account_id.trim()) {
+      updates.unipile_account_id = unipile_account_id.trim();
     }
 
     const [updated] = await db
@@ -262,6 +288,11 @@ export const updateConnectedEmail = async (req, res, next) => {
         .set(campaignSync)
         .where(eq(email_campaigns.connected_email_id, emailId));
     }
+
+    await deleteCachedKeys([
+      `dash:connected_emails:${company.id}`,
+      ...(company.user_id ? [`dash:campaigns:${company.user_id}`] : []),
+    ]);
 
     return res.status(200).json({
       success: true,
@@ -291,6 +322,8 @@ export const deleteConnectedEmail = async (req, res, next) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'Connected email not found.' });
     }
+
+    await deleteCachedKeys([`dash:connected_emails:${company.id}`]);
 
     return res.status(200).json({
       success: true,

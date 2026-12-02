@@ -5,6 +5,7 @@ import { ai_model_health_logs } from '../models/healthLog.js';
 import { eq, and, desc } from 'drizzle-orm';
 import { encryptKey, decryptKey, maskApiKey } from '../utils/crypto.js';
 import { executeAiModelInference } from '../services/aiInferenceService.js';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
 
 const DEFAULT_MODELS = {
   gemini: 'gemini-3.1-flash-lite',
@@ -22,6 +23,16 @@ const DEFAULT_MODELS = {
  */
 export const getAiModels = async (req, res, next) => {
   try {
+    const cacheKey = `dash:ai_models:${req.user.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.models)) {
+      return res.status(200).json({
+        success: true,
+        models: cached.models,
+        cached: true,
+      });
+    }
+
     const db = getDb();
     const models = await db
       .select({
@@ -41,6 +52,8 @@ export const getAiModels = async (req, res, next) => {
       .from(ai_models)
       .where(eq(ai_models.user_id, req.user.id))
       .orderBy(desc(ai_models.created_at));
+
+    await setCachedJson(cacheKey, { models }, 3600);
 
     return res.status(200).json({
       success: true,
@@ -121,6 +134,11 @@ export const createAiModel = async (req, res, next) => {
       console.warn('[createAiModel] Key mirror warning:', mirrorErr.message);
     }
 
+    await deleteCachedKeys([
+      `dash:ai_models:${req.user.id}`,
+      `dash:api_keys:${req.user.id}`,
+    ]);
+
     return res.status(201).json({
       success: true,
       message: 'AI Model added successfully.',
@@ -185,6 +203,8 @@ export const updateAiModel = async (req, res, next) => {
       .where(and(eq(ai_models.id, id), eq(ai_models.user_id, req.user.id)))
       .returning();
 
+    await deleteCachedKeys([`dash:ai_models:${req.user.id}`]);
+
     return res.status(200).json({
       success: true,
       message: 'AI model updated successfully.',
@@ -232,6 +252,8 @@ export const deleteAiModel = async (req, res, next) => {
     if (!deleted) {
       return res.status(404).json({ success: false, error: 'AI model not found.' });
     }
+
+    await deleteCachedKeys([`dash:ai_models:${req.user.id}`]);
 
     return res.status(200).json({
       success: true,

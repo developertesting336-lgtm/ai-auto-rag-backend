@@ -68,6 +68,9 @@ export const campaign_email_logs = pgTable(
     subject: text('subject'),
     snippet: text('snippet'),
     body: text('body'),
+    tag: varchar('tag', { length: 100 }),
+    assigned_to: uuid('assigned_to'),
+    inbox_state: varchar('inbox_state', { length: 30 }).default('open'),
     reply_status: varchar('reply_status', { length: 50 }).default('received'), // 'received', 'replied', 'skipped', 'failed'
     ai_generated_reply: text('ai_generated_reply'),
     ai_model_used: varchar('ai_model_used', { length: 150 }),

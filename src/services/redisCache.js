@@ -63,3 +63,19 @@ export async function deleteCachedKeys(keys = []) {
   if (valid.length === 0) return;
   await runRedisCommand(['DEL', ...valid]);
 }
+
+export async function deleteCachedByPattern(pattern) {
+  if (!pattern) return;
+  let cursor = '0';
+  let iterations = 0;
+  do {
+    const scanRes = await runRedisCommand(['SCAN', cursor, 'MATCH', pattern, 'COUNT', '100']);
+    if (!Array.isArray(scanRes) || scanRes.length < 2) break;
+    cursor = String(scanRes[0] ?? '0');
+    const keys = Array.isArray(scanRes[1]) ? scanRes[1] : [];
+    if (keys.length > 0) {
+      await deleteCachedKeys(keys);
+    }
+    iterations++;
+  } while (cursor !== '0' && iterations < 10);
+}

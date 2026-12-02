@@ -2,6 +2,7 @@ import { getDb } from '../db/drizzle.js';
 import { api_keys } from '../models/apiKey.js';
 import { eq, and, desc } from 'drizzle-orm';
 import { encryptKey, maskApiKey } from '../utils/crypto.js';
+import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
 
 export const saveKey = async (req, res, next) => {
   try {
@@ -38,6 +39,8 @@ export const saveKey = async (req, res, next) => {
         created_at: api_keys.created_at,
       });
 
+    await deleteCachedKeys([`dash:api_keys:${req.user.id}`]);
+
     return res.status(201).json({
       success: true,
       message: 'API Key added successfully.',
@@ -50,6 +53,16 @@ export const saveKey = async (req, res, next) => {
 
 export const getKeys = async (req, res, next) => {
   try {
+    const cacheKey = `dash:api_keys:${req.user.id}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached && Array.isArray(cached.data)) {
+      return res.status(200).json({
+        success: true,
+        data: cached.data,
+        cached: true,
+      });
+    }
+
     const db = getDb();
     const keys = await db
       .select({
@@ -63,6 +76,8 @@ export const getKeys = async (req, res, next) => {
       .from(api_keys)
       .where(eq(api_keys.user_id, req.user.id))
       .orderBy(desc(api_keys.created_at));
+
+    await setCachedJson(cacheKey, { data: keys }, 3600);
 
     return res.status(200).json({
       success: true,
@@ -89,6 +104,8 @@ export const deleteKey = async (req, res, next) => {
         error: 'API Key not found.',
       });
     }
+
+    await deleteCachedKeys([`dash:api_keys:${req.user.id}`]);
 
     return res.status(200).json({
       success: true,
@@ -154,6 +171,8 @@ export const updateKey = async (req, res, next) => {
         created_at: api_keys.created_at,
         updated_at: api_keys.updated_at,
       });
+
+    await deleteCachedKeys([`dash:api_keys:${req.user.id}`]);
 
     return res.status(200).json({
       success: true,

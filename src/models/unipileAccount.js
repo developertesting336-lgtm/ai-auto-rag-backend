@@ -19,7 +19,7 @@ export const unipile_accounts = pgTable(
       .references(() => companies.id, { onDelete: 'cascade' }),
     user_id: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
     account_name: varchar('account_name', { length: 255 }).notNull(),
-    unipile_account_id: varchar('unipile_account_id', { length: 255 }).notNull(),
+    unipile_account_id: varchar('unipile_account_id', { length: 255 }),
     unipile_dsn: varchar('unipile_dsn', { length: 255 }).notNull(),
     api_key_encrypted: text('api_key_encrypted').notNull(),
     api_key_hash: varchar('api_key_hash', { length: 128 }).notNull(),
