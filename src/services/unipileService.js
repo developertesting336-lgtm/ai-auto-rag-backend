@@ -109,9 +109,9 @@ export async function sendUnipileEmail({
 
   if (hasAttachments) {
     const formData = new FormData();
-    formData.append('to', JSON.stringify([{ identifier: toEmail, display_name: toName || toEmail }]));
+    formData.append('to', JSON.stringify([{ email: toEmail, name: toName || toEmail }]));
     if (cc && cc.length > 0) {
-      formData.append('cc', JSON.stringify(cc.map((email) => ({ identifier: email }))));
+      formData.append('cc', JSON.stringify(cc.map((email) => ({ email }))));
     }
     formData.append('subject', subject);
     formData.append('plain_text', text);
@@ -132,8 +132,8 @@ export async function sendUnipileEmail({
     };
   } else {
     const v2Payload = {
-      to: [{ identifier: toEmail, display_name: toName || toEmail }],
-      ...(cc && cc.length > 0 ? { cc: cc.map((email) => ({ identifier: email })) } : {}),
+      to: [{ email: toEmail, name: toName || toEmail }],
+      ...(cc && cc.length > 0 ? { cc: cc.map((email) => ({ email })) } : {}),
       subject,
       plain_text: text,
       ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
