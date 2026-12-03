@@ -29,6 +29,8 @@ import {
   getCompanyEmailNotes,
   addCompanyEmailNote,
   assignCompanyEmail,
+  replyCompanyEmail,
+  toggleCompanyEmailReadStatus,
 } from '../controllers/memberTeamController.js';
 import {
   getConnectedEmails,
@@ -106,6 +108,8 @@ router.get('/:companyId/emails/:mailId', requireCompanyRole('owner', 'admin', 'e
 router.get('/:companyId/emails/:mailId/notes', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmailNotes);
 router.post('/:companyId/emails/:mailId/notes', requireCompanyRole('owner', 'admin', 'employee'), addCompanyEmailNote);
 router.patch('/:companyId/emails/:mailId/assign', requireCompanyRole('owner', 'admin', 'employee'), assignCompanyEmail);
+router.patch('/:companyId/emails/:mailId/read', requireCompanyRole('owner', 'admin', 'employee'), toggleCompanyEmailReadStatus);
+router.post('/:companyId/emails/:mailId/reply', requireCompanyRole('owner', 'admin', 'employee'), upload.array('attachments', 10), replyCompanyEmail);
 
 // Connected Emails (Strictly Owner-only per company)
 router.get('/:companyId/connected-emails', requireCompanyRole('owner'), getConnectedEmails);

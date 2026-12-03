@@ -422,6 +422,15 @@ export const initDb = async () => {
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
     await query(`DELETE FROM inbound_emails WHERE COALESCE(from_email, '') = '' AND COALESCE(subject, '') IN ('', 'No Subject') AND COALESCE(snippet, '') = '' AND COALESCE(body, '') = '';`);
+    await query(`
+      DELETE FROM inbound_emails a
+      USING inbound_emails b
+      WHERE a.id > b.id
+        AND a.user_id = b.user_id
+        AND a.message_id IS NOT NULL
+        AND a.message_id = b.message_id;
+    `);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_inbound_emails_user_msg_unique ON inbound_emails(user_id, message_id) WHERE message_id IS NOT NULL;`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
@@ -444,6 +453,19 @@ export const initDb = async () => {
     `);
     await query(`CREATE INDEX IF NOT EXISTS idx_email_notes_company_mail ON email_notes(company_id, mail_id);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_email_notes_created_at ON email_notes(created_at);`);
+
+    // 14c. Per-Team-Member Email Read State Table (Gmail-style Read/Unread)
+    await query(`
+      CREATE TABLE IF NOT EXISTS email_reads (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        mail_id UUID NOT NULL,
+        user_id UUID NOT NULL,
+        read_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_email_reads_unique ON email_reads(company_id, mail_id, user_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_email_reads_user_company ON email_reads(company_id, user_id);`);
 
     // 15. Unipile Accounts Table (Per-company Unipile credentials with KEYS_HASH encryption + SHA-256 hash)
     await query(`

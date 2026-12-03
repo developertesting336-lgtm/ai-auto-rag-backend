@@ -4,18 +4,39 @@ import { company_users, teams, team_members } from '../models/team.js';
 import { users } from '../models/user.js';
 import { refresh_tokens } from '../models/refreshToken.js';
 import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
-import { inbound_emails, email_notes } from '../models/emailIntegration.js';
+import { inbound_emails, email_notes, email_reads } from '../models/emailIntegration.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { connected_emails } from '../models/connectedEmail.js';
 import { decryptKey } from '../utils/crypto.js';
 import { getCachedJson, setCachedJson, deleteCachedKeys, deleteCachedByPattern } from '../services/redisCache.js';
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
-import { fetchUnipileEmailById, fetchUnipileEmailsList } from '../services/unipileService.js';
+import { fetchUnipileEmailById, fetchUnipileEmailsList, sendUnipileEmail } from '../services/unipileService.js';
 import { eq, and, or, inArray, desc, asc, ne, isNull, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ASSIGNABLE_ROLES = ['admin', 'employee'];
 const VALID_STATUSES = ['active', 'invited', 'disabled'];
+
+let emailReadsTableReady = false;
+async function ensureEmailReadsTable(db) {
+  if (emailReadsTableReady) return;
+  try {
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS email_reads (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        mail_id UUID NOT NULL,
+        user_id UUID NOT NULL,
+        read_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_email_reads_unique ON email_reads(company_id, mail_id, user_id);`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS idx_email_reads_user_company ON email_reads(company_id, user_id);`);
+    emailReadsTableReady = true;
+  } catch {
+    // Non-fatal if already exists
+  }
+}
 
 const safeMemberSelect = {
   id: company_users.id,
@@ -1032,22 +1053,48 @@ export const getCompanyEmails = async (req, res, next) => {
 
     unified.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
-    // Attach internal note/comment counts for each email
+    // Deduplicate emails by message_id or (sender + subject + snippet) so identical copies never show twice
+    const seenEmailKeys = new Set();
+    unified = unified.filter((m) => {
+      const key = m.message_id
+        ? `msg:${m.message_id}`
+        : `fb:${(m.from_email || '').toLowerCase()}|${m.subject || ''}|${(m.snippet || '').slice(0, 80)}`;
+      if (seenEmailKeys.has(key)) return false;
+      seenEmailKeys.add(key);
+      return true;
+    });
+
+    // Attach internal note/comment counts and per-user read status for each email
     const mailIds = unified.map((m) => m.id);
     if (mailIds.length > 0) {
-      const noteCounts = await db
-        .select({
-          mail_id: email_notes.mail_id,
-          count: sql`COUNT(*)::int`,
-        })
-        .from(email_notes)
-        .where(and(eq(email_notes.company_id, company.id), inArray(email_notes.mail_id, mailIds)))
-        .groupBy(email_notes.mail_id);
+      await ensureEmailReadsTable(db);
+      const [noteCounts, userReads] = await Promise.all([
+        db
+          .select({
+            mail_id: email_notes.mail_id,
+            count: sql`COUNT(*)::int`,
+          })
+          .from(email_notes)
+          .where(and(eq(email_notes.company_id, company.id), inArray(email_notes.mail_id, mailIds)))
+          .groupBy(email_notes.mail_id),
+        db
+          .select({ mail_id: email_reads.mail_id })
+          .from(email_reads)
+          .where(
+            and(
+              eq(email_reads.company_id, company.id),
+              eq(email_reads.user_id, req.user.id),
+              inArray(email_reads.mail_id, mailIds)
+            )
+          ),
+      ]);
 
       const countMap = new Map(noteCounts.map((r) => [r.mail_id, Number(r.count) || 0]));
+      const readSet = new Set(userReads.map((r) => r.mail_id));
       unified = unified.map((m) => ({
         ...m,
         notes_count: countMap.get(m.id) || 0,
+        is_read: readSet.has(m.id),
       }));
     }
 
@@ -1207,7 +1254,19 @@ export const getCompanyEmailById = async (req, res, next) => {
     const forceRefresh = req.query.refresh === 'true';
     const cacheKey = `email:full:${company.id}:${mailRecord.id}:${mailRecord.reply_status}`;
 
-    // 3b. Load internal notes & comments attached to this email
+    // 3b. Mark email as read for the current logged-in team member (Gmail-style per-user read state)
+    await ensureEmailReadsTable(db);
+    await db
+      .insert(email_reads)
+      .values({
+        company_id: company.id,
+        mail_id: mailRecord.id,
+        user_id: req.user.id,
+      })
+      .onConflictDoNothing();
+    mailRecord.is_read = true;
+
+    // 3c. Load internal notes & comments attached to this email
     const notes = await db
       .select()
       .from(email_notes)
@@ -1736,6 +1795,241 @@ export const removeTeamEmail = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/companies/:companyId/emails/:mailId/reply
+ * Reply to an inbound or campaign email via Unipile (supports multipart file attachments).
+ */
+export const replyCompanyEmail = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const { to_email, cc, subject, body } = req.body || {};
+    const files = Array.isArray(req.files) ? req.files : [];
+    const db = getDb();
+    const company = req.company;
+
+    if (!body || !String(body).trim()) {
+      return res.status(400).json({ success: false, error: 'Reply message body is required.' });
+    }
+
+    // 1. Locate mail in campaign_email_logs or inbound_emails
+    let source = null;
+    let mail = null;
+    let creds = null;
+
+    const [campLog] = await db
+      .select({
+        log: campaign_email_logs,
+        campAccountId: email_campaigns.unipile_account_id,
+        campDsn: email_campaigns.unipile_dsn,
+        campKeyEnc: email_campaigns.unipile_api_key_encrypted,
+      })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        and(
+          eq(campaign_email_logs.id, mailId),
+          or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id))
+        )
+      )
+      .limit(1);
+
+    if (campLog) {
+      source = 'campaign';
+      mail = campLog.log;
+      if (campLog.campKeyEnc && (campLog.log.account_id || campLog.campAccountId)) {
+        creds = {
+          dsn: campLog.campDsn || 'https://api.unipile.com',
+          apiKey: decryptKey(campLog.campKeyEnc),
+          accountId: campLog.log.account_id || campLog.campAccountId,
+        };
+      }
+    } else {
+      const [inbound] = await db
+        .select()
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.id, mailId),
+            or(
+              eq(inbound_emails.company_id, company.id),
+              and(isNull(inbound_emails.company_id), eq(inbound_emails.user_id, company.user_id))
+            )
+          )
+        )
+        .limit(1);
+
+      if (inbound) {
+        source = 'inbound';
+        mail = inbound;
+      }
+    }
+
+    if (!mail) {
+      return res.status(404).json({ success: false, error: 'Email not found in this company.' });
+    }
+
+    // 2. Resolve Unipile credentials from connected_emails (matching account_id first, then any active in company)
+    if (!creds && mail.account_id) {
+      const [matchedCe] = await db
+        .select()
+        .from(connected_emails)
+        .where(and(eq(connected_emails.company_id, company.id), eq(connected_emails.unipile_account_id, mail.account_id)))
+        .limit(1);
+      if (matchedCe?.unipile_api_key_encrypted) {
+        creds = {
+          dsn: matchedCe.unipile_dsn || 'https://api.unipile.com',
+          apiKey: decryptKey(matchedCe.unipile_api_key_encrypted),
+          accountId: matchedCe.unipile_account_id,
+        };
+      }
+    }
+
+    if (!creds) {
+      const [fallbackCe] = await db
+        .select()
+        .from(connected_emails)
+        .where(and(eq(connected_emails.company_id, company.id), eq(connected_emails.status, 'active')))
+        .orderBy(desc(connected_emails.created_at))
+        .limit(1);
+      if (fallbackCe?.unipile_api_key_encrypted) {
+        creds = {
+          dsn: fallbackCe.unipile_dsn || 'https://api.unipile.com',
+          apiKey: decryptKey(fallbackCe.unipile_api_key_encrypted),
+          accountId: fallbackCe.unipile_account_id,
+        };
+      }
+    }
+
+    if (!creds?.apiKey || !creds?.accountId) {
+      return res.status(400).json({
+        success: false,
+        error: 'No active Connected Email with Unipile credentials found to send this reply.',
+      });
+    }
+
+    const recipientEmail = (to_email && String(to_email).trim()) || mail.from_email;
+    if (!recipientEmail) {
+      return res.status(400).json({ success: false, error: 'Recipient email address is missing.' });
+    }
+
+    const replySubject =
+      (subject && String(subject).trim()) ||
+      (mail.subject?.toLowerCase().startsWith('re:') ? mail.subject : `Re: ${mail.subject || 'Your Email'}`);
+    const replyText = String(body).trim();
+    const ccList = cc
+      ? String(cc)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    const attachments = files.map((f) => ({
+      filename: f.originalname || 'attachment',
+      contentType: f.mimetype || 'application/octet-stream',
+      buffer: f.buffer,
+    }));
+
+    const sendResult = await sendUnipileEmail({
+      dsn: creds.dsn,
+      apiKey: creds.apiKey,
+      accountId: creds.accountId,
+      toEmail: recipientEmail,
+      toName: mail.from_name || recipientEmail,
+      cc: ccList,
+      subject: replySubject,
+      text: replyText,
+      replyToMessageId: mail.message_id || undefined,
+      attachments,
+    });
+
+    if (!sendResult.ok) {
+      return res.status(502).json({
+        success: false,
+        error: `Failed to send reply via Unipile (HTTP ${sendResult.status}): ${JSON.stringify(sendResult.errorData || {})}`,
+      });
+    }
+
+    // 3. Persist reply status & text
+    if (source === 'campaign') {
+      await db
+        .update(campaign_email_logs)
+        .set({
+          reply_status: 'replied',
+          ai_generated_reply: replyText,
+          inbox_state: 'resolved',
+        })
+        .where(eq(campaign_email_logs.id, mailId));
+    } else {
+      await db
+        .update(inbound_emails)
+        .set({
+          reply_status: 'replied',
+          reply_text: replyText,
+          inbox_state: 'resolved',
+        })
+        .where(eq(inbound_emails.id, mailId));
+    }
+
+    await deleteCachedByPattern(`email:full:${company.id}:${mailId}:*`);
+
+    return res.status(200).json({
+      success: true,
+      message: `Reply sent to ${recipientEmail}${attachments.length > 0 ? ` with ${attachments.length} attachment(s)` : ''}.`,
+      reply_status: 'replied',
+      inbox_state: 'resolved',
+      reply_text: replyText,
+      attachments_count: attachments.length,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * PATCH /api/companies/:companyId/emails/:mailId/read
+ * Toggle per-user read/unread state for an email (Gmail-style).
+ */
+export const toggleCompanyEmailReadStatus = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const { is_read } = req.body || {};
+    const db = getDb();
+    const company = req.company;
+
+    await ensureEmailReadsTable(db);
+    const markRead = Boolean(is_read);
+
+    if (markRead) {
+      await db
+        .insert(email_reads)
+        .values({
+          company_id: company.id,
+          mail_id: mailId,
+          user_id: req.user.id,
+        })
+        .onConflictDoNothing();
+    } else {
+      await db
+        .delete(email_reads)
+        .where(
+          and(
+            eq(email_reads.company_id, company.id),
+            eq(email_reads.mail_id, mailId),
+            eq(email_reads.user_id, req.user.id)
+          )
+        );
+    }
+
+    return res.status(200).json({
+      success: true,
+      mail_id: mailId,
+      is_read: markRead,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -1755,4 +2049,6 @@ export default {
   getCompanyEmailNotes,
   addCompanyEmailNote,
   assignCompanyEmail,
+  replyCompanyEmail,
+  toggleCompanyEmailReadStatus,
 };

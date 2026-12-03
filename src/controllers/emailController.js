@@ -9,6 +9,8 @@ import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
 import { deleteCachedKeys } from '../services/redisCache.js';
 import { fetchUnipileEmailById } from '../services/unipileService.js';
+
+const inFlightWebhookKeys = new Set();
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { decryptKey } from '../utils/crypto.js';
 
@@ -272,8 +274,23 @@ export const handleWebhook = async (req, res) => {
       }
     }
 
+    console.log(
+      '[Unipile Webhook Debug] /api/email/webhook',
+      JSON.stringify(
+        {
+          token: token || null,
+          contentType: req.headers['content-type'] || null,
+          payload,
+        },
+        null,
+        2
+      )
+    );
+
     const accountId =
       payload.account_id ||
+      payload.payload?.account_id ||
+      payload.payload?.email?.account_id ||
       payload.data?.account_id ||
       payload.accountId ||
       payload.data?.accountId;
@@ -320,11 +337,11 @@ export const handleWebhook = async (req, res) => {
       });
     }
 
-    // Ignore non-inbound webhook events (e.g. account sync, mail_sent, mail_moved)
+    // Ignore non-inbound webhook events (e.g. email.folder.update, mail_sent, mail_moved)
     const eventName = String(payload.event || payload.type || '').toLowerCase().trim();
     if (
       eventName &&
-      !['mail_received', 'email_received', 'email.received', 'message_received', 'inbound_email'].includes(eventName)
+      !['mail_received', 'email_received', 'email.received', 'email.new', 'mail.new', 'message.new', 'message_received', 'inbound_email'].includes(eventName)
     ) {
       return res.status(200).json({
         success: true,
@@ -333,9 +350,35 @@ export const handleWebhook = async (req, res) => {
       });
     }
 
-    // Extract email data from Unipile v2 / v1 mail_received event
-    let emailData = payload.email || payload.message || payload.data || payload;
-    const messageId = emailData.email_id || emailData.id || emailData.message_id || payload.email_id || payload.id || null;
+    // Only process INBOX folder events when Unipile v2 sends per-folder notifications (avoids duplicate IMPORTANT / CATEGORY_PERSONAL copies)
+    const folderId = String(payload.payload?.folder_id || '').toUpperCase().trim();
+    if (folderId && folderId !== 'INBOX') {
+      return res.status(200).json({
+        success: true,
+        ignored: true,
+        reason: `Ignored non-INBOX folder "${folderId}".`,
+      });
+    }
+
+    // Extract email data from Unipile v2 (payload.payload.email) / v1 (mail_received) event
+    let emailData =
+      payload.payload?.email ||
+      payload.payload?.message ||
+      (payload.payload && payload.payload.object !== 'EmailFolder' ? payload.payload : null) ||
+      payload.email ||
+      payload.message ||
+      payload.data ||
+      payload;
+
+    // For Event wrappers (payload.object === 'Event'), avoid falling back to Event id (evt_...)
+    const messageId =
+      emailData.email_id ||
+      emailData.id ||
+      emailData.message_id ||
+      emailData.provider_id ||
+      payload.email_id ||
+      (payload.object !== 'Event' ? payload.id : null) ||
+      null;
     const resolvedAccountId = accountId ? String(accountId).trim() : (integration.account_id || null);
 
     // Resolve company_id and team_id from connected_emails / email_campaigns / companies
@@ -468,94 +511,147 @@ export const handleWebhook = async (req, res) => {
 
     const finalSubject = subject || 'No Subject';
 
-    // Deduplicate if Unipile retries the same webhook event
-    if (messageId) {
-      const [existingMail] = await db
-        .select({ id: inbound_emails.id })
-        .from(inbound_emails)
-        .where(
-          and(
-            eq(inbound_emails.user_id, integration.user_id),
-            eq(inbound_emails.message_id, String(messageId))
-          )
-        )
-        .limit(1);
+    // Deduplicate concurrent same-millisecond webhooks & retries
+    const dedupKey = messageId
+      ? `${integration.user_id}:msg:${String(messageId)}`
+      : `${integration.user_id}:fb:${fromEmail.toLowerCase()}|${finalSubject}|${snippet.slice(0, 60)}`;
 
-      if (existingMail) {
-        return res.status(200).json({
-          success: true,
-          received: true,
-          duplicate: true,
-          emailId: existingMail.id,
-        });
-      }
+    if (inFlightWebhookKeys.has(dedupKey)) {
+      return res.status(200).json({
+        success: true,
+        received: true,
+        duplicate: true,
+        reason: 'Concurrent duplicate webhook suppressed.',
+      });
     }
 
-    const aiTag = await classifyEmailTagWithOwnerAi({
-      db,
-      ownerUserId: integration.user_id,
-      subject: finalSubject,
-      fromEmail,
-      fromName,
-      bodyPreview: snippet || plainText,
-    });
-
-    // Store inbound email event in database (short preview + metadata; full email fetched & cached on open)
-    const [savedInbound] = await db
-      .insert(inbound_emails)
-      .values({
-        user_id: integration.user_id,
-        company_id: resolvedCompanyId,
-        team_id: resolvedTeamId,
-        account_id: resolvedAccountId,
-        message_id: messageId ? String(messageId) : null,
-        from_email: fromEmail,
-        from_name: fromName,
-        to_email: toEmail,
-        subject: finalSubject,
-        snippet: snippet,
-        body: plainText,
-        tag: aiTag,
-        reply_status: 'received',
-        raw_payload: payload,
-      })
-      .returning();
-
-    // Invalidate cached thread emails if this incoming mail is a reply
-    if (resolvedCompanyId) {
-      const cleanSubject = finalSubject.replace(/^(re|fwd):\s*/gi, '').trim();
-      const replyRef = emailData.in_reply_to || emailData.thread_id || null;
-      if (replyRef || cleanSubject) {
-        const relatedInbound = await db
-          .select({ id: inbound_emails.id, reply_status: inbound_emails.reply_status })
+    inFlightWebhookKeys.add(dedupKey);
+    try {
+      if (messageId) {
+        const [existingMail] = await db
+          .select({ id: inbound_emails.id })
           .from(inbound_emails)
           .where(
             and(
-              eq(inbound_emails.company_id, resolvedCompanyId),
-              replyRef
-                ? eq(inbound_emails.message_id, String(replyRef))
-                : sql`LOWER(REGEXP_REPLACE(COALESCE(${inbound_emails.subject}, ''), '^(re|fwd):\\s*', '', 'gi')) = LOWER(${cleanSubject})`
+              eq(inbound_emails.user_id, integration.user_id),
+              eq(inbound_emails.message_id, String(messageId))
             )
           )
-          .limit(20);
+          .limit(1);
 
-        const keysToDelete = relatedInbound.flatMap((r) => [
-          `email:full:${resolvedCompanyId}:${r.id}:${r.reply_status || 'received'}`,
-          `email:full:${resolvedCompanyId}:${r.id}:received`,
-          `email:full:${resolvedCompanyId}:${r.id}:replied`,
-        ]);
-        await deleteCachedKeys(keysToDelete);
+        if (existingMail) {
+          return res.status(200).json({
+            success: true,
+            received: true,
+            duplicate: true,
+            emailId: existingMail.id,
+          });
+        }
+      } else {
+        const [existingFallback] = await db
+          .select({ id: inbound_emails.id })
+          .from(inbound_emails)
+          .where(
+            and(
+              eq(inbound_emails.user_id, integration.user_id),
+              eq(inbound_emails.from_email, fromEmail),
+              eq(inbound_emails.subject, finalSubject),
+              eq(inbound_emails.snippet, snippet)
+            )
+          )
+          .limit(1);
+
+        if (existingFallback) {
+          return res.status(200).json({
+            success: true,
+            received: true,
+            duplicate: true,
+            emailId: existingFallback.id,
+          });
+        }
       }
+
+      const aiTag = await classifyEmailTagWithOwnerAi({
+        db,
+        ownerUserId: integration.user_id,
+        subject: finalSubject,
+        fromEmail,
+        fromName,
+        bodyPreview: snippet || plainText,
+      });
+
+      // Store inbound email event in database (short preview + metadata; full email fetched & cached on open)
+      let savedInbound;
+      try {
+        const [inserted] = await db
+          .insert(inbound_emails)
+          .values({
+            user_id: integration.user_id,
+            company_id: resolvedCompanyId,
+            team_id: resolvedTeamId,
+            account_id: resolvedAccountId,
+            message_id: messageId ? String(messageId) : null,
+            from_email: fromEmail,
+            from_name: fromName,
+            to_email: toEmail,
+            subject: finalSubject,
+            snippet: snippet,
+            body: plainText,
+            tag: aiTag,
+            reply_status: 'received',
+            raw_payload: payload,
+          })
+          .returning();
+        savedInbound = inserted;
+      } catch (insertErr) {
+        if (insertErr?.code === '23505') {
+          return res.status(200).json({
+            success: true,
+            received: true,
+            duplicate: true,
+          });
+        }
+        throw insertErr;
+      }
+
+      // Invalidate cached thread emails if this incoming mail is a reply
+      if (resolvedCompanyId) {
+        const cleanSubject = finalSubject.replace(/^(re|fwd):\s*/gi, '').trim();
+        const replyRef = emailData.in_reply_to || emailData.thread_id || null;
+        if (replyRef || cleanSubject) {
+          const relatedInbound = await db
+            .select({ id: inbound_emails.id, reply_status: inbound_emails.reply_status })
+            .from(inbound_emails)
+            .where(
+              and(
+                eq(inbound_emails.company_id, resolvedCompanyId),
+                replyRef
+                  ? eq(inbound_emails.message_id, String(replyRef))
+                  : sql`LOWER(REGEXP_REPLACE(COALESCE(${inbound_emails.subject}, ''), '^(re|fwd):\\s*', '', 'gi')) = LOWER(${cleanSubject})`
+              )
+            )
+            .limit(20);
+
+          const keysToDelete = relatedInbound.flatMap((r) => [
+            `email:full:${resolvedCompanyId}:${r.id}:${r.reply_status || 'received'}`,
+            `email:full:${resolvedCompanyId}:${r.id}:received`,
+            `email:full:${resolvedCompanyId}:${r.id}:replied`,
+          ]);
+          await deleteCachedKeys(keysToDelete);
+        }
+      }
+
+      console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
+
+      return res.status(200).json({
+        success: true,
+        received: true,
+        emailId: savedInbound.id,
+        userId: integration.user_id,
+      });
+    } finally {
+      inFlightWebhookKeys.delete(dedupKey);
     }
-
-    console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
-
-    return res.status(200).json({
-      success: true,
-      received: true,
-      emailId: savedInbound.id,
-      userId: integration.user_id,
-    });
   } catch (err) {
     console.error('[Unipile Webhook Error]:', err);
     return res.status(500).json({ success: false, error: err.message });

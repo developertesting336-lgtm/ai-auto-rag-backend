@@ -6,6 +6,7 @@ import {
   boolean,
   timestamp,
   index,
+  uniqueIndex,
   jsonb,
 } from 'drizzle-orm/pg-core';
 import { users } from './user.js';
@@ -89,6 +90,23 @@ export const email_notes = pgTable(
   (table) => [
     index('idx_email_notes_company_mail').on(table.company_id, table.mail_id),
     index('idx_email_notes_created_at').on(table.created_at),
+  ]
+);
+
+export const email_reads = pgTable(
+  'email_reads',
+  {
+    id: uuid('id').defaultRandom().primaryKey().notNull(),
+    company_id: uuid('company_id')
+      .notNull()
+      .references(() => companies.id, { onDelete: 'cascade' }),
+    mail_id: uuid('mail_id').notNull(),
+    user_id: uuid('user_id').notNull(),
+    read_at: timestamp('read_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_email_reads_unique').on(table.company_id, table.mail_id, table.user_id),
+    index('idx_email_reads_user_company').on(table.company_id, table.user_id),
   ]
 );
 

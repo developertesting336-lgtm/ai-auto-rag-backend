@@ -93,31 +93,63 @@ export async function sendUnipileEmail({
   accountId,
   toEmail,
   toName,
+  cc,
   subject,
   text,
   replyToMessageId,
+  attachments = [],
 }) {
   const baseUrl = normalizeUnipileBaseUrl(dsn);
   const encAccount = encodeURIComponent(accountId);
+  const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
-  // Unipile API v2: POST /v2/{account_id}/emails/send (JSON)
+  // Unipile API v2: POST /v2/{account_id}/emails/send
   const v2Endpoint = `${baseUrl}/v2/${encAccount}/emails/send`;
-  const v2Payload = {
-    to: [{ identifier: toEmail, display_name: toName || toEmail }],
-    subject,
-    plain_text: text,
-    ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
-  };
+  let v2Options;
 
-  const v2Res = await fetchWithTimeout(v2Endpoint, {
-    method: 'POST',
-    headers: {
-      'X-API-KEY': apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(v2Payload),
-  });
+  if (hasAttachments) {
+    const formData = new FormData();
+    formData.append('to', JSON.stringify([{ identifier: toEmail, display_name: toName || toEmail }]));
+    if (cc && cc.length > 0) {
+      formData.append('cc', JSON.stringify(cc.map((email) => ({ identifier: email }))));
+    }
+    formData.append('subject', subject);
+    formData.append('plain_text', text);
+    if (replyToMessageId) {
+      formData.append('reply_to_message_id', replyToMessageId);
+    }
+    for (const file of attachments) {
+      const blob = new Blob([file.buffer], { type: file.contentType || 'application/octet-stream' });
+      formData.append('attachments', blob, file.filename || 'attachment');
+    }
+    v2Options = {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': apiKey,
+        Accept: 'application/json',
+      },
+      body: formData,
+    };
+  } else {
+    const v2Payload = {
+      to: [{ identifier: toEmail, display_name: toName || toEmail }],
+      ...(cc && cc.length > 0 ? { cc: cc.map((email) => ({ identifier: email })) } : {}),
+      subject,
+      plain_text: text,
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+    };
+    v2Options = {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(v2Payload),
+    };
+  }
+
+  const v2Res = await fetchWithTimeout(v2Endpoint, v2Options, hasAttachments ? 20000 : 8000);
 
   if (v2Res.ok) {
     return { ok: true, status: v2Res.status, data: await v2Res.json().catch(() => ({})) };
@@ -130,21 +162,51 @@ export async function sendUnipileEmail({
 
   // Fallback to v1
   const v1Endpoint = `${baseUrl}/api/v1/emails`;
-  const v1Res = await fetchWithTimeout(v1Endpoint, {
-    method: 'POST',
-    headers: {
-      'X-API-KEY': apiKey,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      account_id: accountId,
-      to: [{ email: toEmail, name: toName || toEmail }],
-      subject,
-      body: text,
-      in_reply_to: replyToMessageId,
-    }),
-  });
+  let v1Options;
+  if (hasAttachments) {
+    const formData = new FormData();
+    formData.append('account_id', accountId);
+    formData.append('to', JSON.stringify([{ email: toEmail, name: toName || toEmail }]));
+    if (cc && cc.length > 0) {
+      formData.append('cc', JSON.stringify(cc.map((email) => ({ email }))));
+    }
+    formData.append('subject', subject);
+    formData.append('body', text);
+    if (replyToMessageId) {
+      formData.append('in_reply_to', replyToMessageId);
+    }
+    for (const file of attachments) {
+      const blob = new Blob([file.buffer], { type: file.contentType || 'application/octet-stream' });
+      formData.append('attachments', blob, file.filename || 'attachment');
+    }
+    v1Options = {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': apiKey,
+        Accept: 'application/json',
+      },
+      body: formData,
+    };
+  } else {
+    v1Options = {
+      method: 'POST',
+      headers: {
+        'X-API-KEY': apiKey,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        account_id: accountId,
+        to: [{ email: toEmail, name: toName || toEmail }],
+        ...(cc && cc.length > 0 ? { cc: cc.map((email) => ({ email })) } : {}),
+        subject,
+        body: text,
+        in_reply_to: replyToMessageId,
+      }),
+    };
+  }
+
+  const v1Res = await fetchWithTimeout(v1Endpoint, v1Options, hasAttachments ? 20000 : 8000);
 
   if (v1Res.ok) {
     return { ok: true, status: v1Res.status, data: await v1Res.json().catch(() => ({})) };

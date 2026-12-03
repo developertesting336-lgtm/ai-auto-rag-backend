@@ -422,6 +422,12 @@ export const handleCampaignWebhook = async (req, res) => {
     const token = req.params.token || req.query.token;
     const payload = req.body || {};
 
+    console.log('[Campaign Webhook Debug] /api/campaigns/webhook', {
+      token: token || null,
+      contentType: req.headers['content-type'] || null,
+      payload,
+    });
+
     if (!token) {
       return res.status(400).json({ success: false, error: 'Missing campaign webhook token in URL.' });
     }
@@ -453,11 +459,11 @@ export const handleCampaignWebhook = async (req, res) => {
       });
     }
 
-    // Ignore non-inbound webhook events (e.g. account sync, mail_sent, mail_moved)
+    // Ignore non-inbound webhook events (e.g. email.folder.update, mail_sent, mail_moved)
     const eventName = String(payload.event || payload.type || '').toLowerCase().trim();
     if (
       eventName &&
-      !['mail_received', 'email_received', 'email.received', 'message_received', 'inbound_email'].includes(eventName)
+      !['mail_received', 'email_received', 'email.received', 'email.new', 'mail.new', 'message.new', 'message_received', 'inbound_email'].includes(eventName)
     ) {
       return res.status(200).json({
         success: true,
@@ -466,8 +472,15 @@ export const handleCampaignWebhook = async (req, res) => {
       });
     }
 
-    // Extract email data (supports both Unipile v2 and v1 webhook payloads)
-    const emailData = payload.email || payload.message || payload.data || payload;
+    // Extract email data (supports Unipile v2 Event -> payload.email and v1 webhook payloads)
+    const emailData =
+      payload.payload?.email ||
+      payload.payload?.message ||
+      (payload.payload && payload.payload.object !== 'EmailFolder' ? payload.payload : null) ||
+      payload.email ||
+      payload.message ||
+      payload.data ||
+      payload;
     let fromEmail = '';
     let fromName = '';
 
