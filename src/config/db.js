@@ -41,13 +41,18 @@ if (Pool) {
 
   const cleanConnectionString = cleanConnectionUrl(rawConnectionString);
 
+  const isServerless = Boolean(process.env.VERCEL);
+  const poolMax = isServerless ? 1 : 2;
+  const idleTimeout = isServerless ? 1000 : 3000;
+
   const connectionConfig = cleanConnectionString
     ? {
         connectionString: cleanConnectionString,
         ssl: isSslRequired ? { rejectUnauthorized: false } : false,
-        max: 3, // Keep pool conservative to stay well below Aiven connection limits
-        idleTimeoutMillis: 5000,
+        max: poolMax, // Keep pool ultra-conservative to stay well below Aiven connection limits
+        idleTimeoutMillis: idleTimeout,
         connectionTimeoutMillis: 10000,
+        allowExitOnIdle: true,
       }
     : {
         host: process.env.DB_HOST || 'localhost',
@@ -56,9 +61,10 @@ if (Pool) {
         password: process.env.DB_PASSWORD || 'postgres',
         database: process.env.DB_NAME || 'defaultdb',
         ssl: isSslRequired ? { rejectUnauthorized: false } : false,
-        max: 3,
-        idleTimeoutMillis: 5000,
+        max: poolMax,
+        idleTimeoutMillis: idleTimeout,
         connectionTimeoutMillis: 10000,
+        allowExitOnIdle: true,
       };
 
   pool = new Pool(connectionConfig);
