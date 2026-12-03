@@ -1,4 +1,5 @@
 import { startHourlyHealthScheduler } from './src/services/modelHealthService.js';
+import { startCronScheduler } from './src/services/cronSchedulerService.js';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -146,6 +147,13 @@ if (!process.env.VERCEL) {
         startHourlyHealthScheduler();
       } catch (schedErr) {
         console.warn(`⚠️ Health scheduler warning:`, schedErr.message);
+      }
+
+      // Initialize Owner AI Cron Job Scheduler
+      try {
+        startCronScheduler();
+      } catch (cronErr) {
+        console.warn(`⚠️ Cron scheduler warning:`, cronErr.message);
       }
     } else {
       console.warn(`⚠️ PostgreSQL Connection: ${dbHealth.message}`);

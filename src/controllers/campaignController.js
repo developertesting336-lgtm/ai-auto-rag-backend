@@ -453,12 +453,26 @@ export const handleCampaignWebhook = async (req, res) => {
       });
     }
 
+    // Ignore non-inbound webhook events (e.g. account sync, mail_sent, mail_moved)
+    const eventName = String(payload.event || payload.type || '').toLowerCase().trim();
+    if (
+      eventName &&
+      !['mail_received', 'email_received', 'email.received', 'message_received', 'inbound_email'].includes(eventName)
+    ) {
+      return res.status(200).json({
+        success: true,
+        ignored: true,
+        reason: `Ignored non-inbound event "${eventName}".`,
+      });
+    }
+
     // Extract email data (supports both Unipile v2 and v1 webhook payloads)
-    const emailData = payload.data || payload;
+    const emailData = payload.email || payload.message || payload.data || payload;
     let fromEmail = '';
     let fromName = '';
 
-    const rawFrom = emailData.from_attendee || emailData.from;
+    const rawFromSource = emailData.from_attendee || emailData.from_attendees || emailData.from || emailData.sender;
+    const rawFrom = Array.isArray(rawFromSource) ? rawFromSource[0] : rawFromSource;
     if (typeof rawFrom === 'object' && rawFrom !== null) {
       fromEmail = rawFrom.identifier || rawFrom.email || rawFrom.address || '';
       fromName = rawFrom.display_name || rawFrom.name || '';
@@ -472,16 +486,25 @@ export const handleCampaignWebhook = async (req, res) => {
       }
     }
 
-    const rawTo = emailData.to_attendees || emailData.to;
+    const rawTo = emailData.to_attendees || emailData.to || emailData.recipients;
     const toEmail = Array.isArray(rawTo)
-      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email : t)).join(', ')
+      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email || t.address : t)).join(', ')
       : (rawTo || '');
 
-    const subject = emailData.subject || 'No Subject';
-    const rawBody = emailData.plain_text || emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
-    const plainText = rawBody.replace(/<[^>]*>?/gm, '').trim();
-    const snippet = plainText ? plainText.slice(0, 180) : '';
+    const subject = (emailData.subject || emailData.title || '').trim();
+    const rawBody = emailData.plain_text || emailData.body_plain || emailData.body || emailData.body_html || emailData.text || emailData.snippet || '';
+    const plainText = String(rawBody).replace(/<[^>]*>?/gm, '').trim();
+    const snippet = (emailData.snippet ? String(emailData.snippet).replace(/<[^>]*>?/gm, '').trim() : '') || (plainText ? plainText.slice(0, 180) : '');
     const messageId = emailData.email_id || emailData.id || emailData.message_id || payload.email_id || payload.id || null;
+
+    // Reject empty/non-email payloads so "Unknown Sender / No Subject" ghost rows are never saved
+    if (!fromEmail && !subject && !plainText) {
+      return res.status(200).json({
+        success: true,
+        ignored: true,
+        reason: 'Webhook payload contained no sender, subject, or body.',
+      });
+    }
 
     // Increment received counter
     await db

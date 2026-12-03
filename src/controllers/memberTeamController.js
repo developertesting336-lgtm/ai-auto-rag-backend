@@ -1022,6 +1022,14 @@ export const getCompanyEmails = async (req, res, next) => {
       unified = unified.filter((m) => m.team_id === requestedTeamId);
     }
 
+    // Never display empty ghost rows ("Unknown Sender / No Subject / No email body")
+    unified = unified.filter((m) => {
+      const hasSender = Boolean((m.from_email || '').trim() || (m.from_name || '').trim());
+      const hasSubject = Boolean((m.subject || '').trim() && m.subject !== 'No Subject');
+      const hasBody = Boolean((m.snippet || '').trim() || (m.body || '').trim());
+      return hasSender || hasSubject || hasBody;
+    });
+
     unified.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     // Attach internal note/comment counts for each email

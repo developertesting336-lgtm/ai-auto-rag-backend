@@ -43,6 +43,14 @@ import {
   testUnipileAccount,
   deleteUnipileAccount,
 } from '../controllers/unipileAccountController.js';
+import {
+  getCronJobs,
+  createCronJob,
+  updateCronJob,
+  deleteCronJob,
+  runCronJobNow,
+  getCronJobLogs,
+} from '../controllers/cronJobController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -111,5 +119,13 @@ router.post('/:companyId/unipile-accounts', requireCompanyRole('owner'), addUnip
 router.put('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), updateUnipileAccount);
 router.post('/:companyId/unipile-accounts/:accountId/test', requireCompanyRole('owner'), testUnipileAccount);
 router.delete('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), deleteUnipileAccount);
+
+// Owner AI Cron Jobs & Scheduler (Strictly Owner-only per company)
+router.get('/:companyId/cron-jobs', requireCompanyRole('owner'), getCronJobs);
+router.post('/:companyId/cron-jobs', requireCompanyRole('owner'), createCronJob);
+router.put('/:companyId/cron-jobs/:jobId', requireCompanyRole('owner'), updateCronJob);
+router.delete('/:companyId/cron-jobs/:jobId', requireCompanyRole('owner'), deleteCronJob);
+router.post('/:companyId/cron-jobs/:jobId/run', requireCompanyRole('owner'), runCronJobNow);
+router.get('/:companyId/cron-jobs/:jobId/logs', requireCompanyRole('owner'), getCronJobLogs);
 
 export default router;

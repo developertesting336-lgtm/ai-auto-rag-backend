@@ -8,6 +8,9 @@ import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
 import { deleteCachedKeys } from '../services/redisCache.js';
+import { fetchUnipileEmailById } from '../services/unipileService.js';
+import { unipile_accounts } from '../models/unipileAccount.js';
+import { decryptKey } from '../utils/crypto.js';
 
 /**
  * Generate a cryptographically secure unique webhook token
@@ -260,7 +263,14 @@ export const handleWebhook = async (req, res) => {
   try {
     const db = getDb();
     const token = req.params.token || req.query.token;
-    const payload = req.body || {};
+    let payload = req.body || {};
+    if (typeof payload === 'string') {
+      try {
+        payload = JSON.parse(payload);
+      } catch {
+        payload = {};
+      }
+    }
 
     const accountId =
       payload.account_id ||
@@ -310,40 +320,28 @@ export const handleWebhook = async (req, res) => {
       });
     }
 
-    // Extract email data from Unipile v2 / v1 mail_received event
-    const emailData = payload.data || payload;
-    let fromEmail = '';
-    let fromName = '';
-
-    const rawFrom = emailData.from_attendee || emailData.from;
-    if (typeof rawFrom === 'object' && rawFrom !== null) {
-      fromEmail = rawFrom.identifier || rawFrom.email || rawFrom.address || '';
-      fromName = rawFrom.display_name || rawFrom.name || '';
-    } else if (typeof rawFrom === 'string') {
-      const match = rawFrom.match(/^(.*?)\s*<(.+?)>$/);
-      if (match) {
-        fromName = match[1].trim();
-        fromEmail = match[2].trim();
-      } else {
-        fromEmail = rawFrom.trim();
-      }
+    // Ignore non-inbound webhook events (e.g. account sync, mail_sent, mail_moved)
+    const eventName = String(payload.event || payload.type || '').toLowerCase().trim();
+    if (
+      eventName &&
+      !['mail_received', 'email_received', 'email.received', 'message_received', 'inbound_email'].includes(eventName)
+    ) {
+      return res.status(200).json({
+        success: true,
+        ignored: true,
+        reason: `Ignored non-inbound event "${eventName}".`,
+      });
     }
 
-    const rawTo = emailData.to_attendees || emailData.to;
-    const toEmail = Array.isArray(rawTo)
-      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email || t.address : t)).join(', ')
-      : (rawTo || '');
-
-    const subject = emailData.subject || 'No Subject';
-    const body = emailData.plain_text || emailData.body || emailData.body_plain || emailData.body_html || emailData.text || emailData.snippet || '';
-    const plainText = String(body).replace(/<[^>]*>?/gm, '').trim();
-    const snippet = emailData.snippet || (plainText ? plainText.slice(0, 180) : '');
+    // Extract email data from Unipile v2 / v1 mail_received event
+    let emailData = payload.email || payload.message || payload.data || payload;
     const messageId = emailData.email_id || emailData.id || emailData.message_id || payload.email_id || payload.id || null;
     const resolvedAccountId = accountId ? String(accountId).trim() : (integration.account_id || null);
 
     // Resolve company_id and team_id from connected_emails / email_campaigns / companies
     let resolvedCompanyId = null;
     let resolvedTeamId = null;
+    let unipileCreds = null;
 
     if (resolvedAccountId) {
       const [connEmail] = await db
@@ -351,6 +349,8 @@ export const handleWebhook = async (req, res) => {
           id: connected_emails.id,
           company_id: connected_emails.company_id,
           team_id: connected_emails.team_id,
+          unipile_dsn: connected_emails.unipile_dsn,
+          unipile_api_key_encrypted: connected_emails.unipile_api_key_encrypted,
         })
         .from(connected_emails)
         .where(eq(connected_emails.unipile_account_id, resolvedAccountId))
@@ -358,6 +358,12 @@ export const handleWebhook = async (req, res) => {
 
       if (connEmail) {
         resolvedCompanyId = connEmail.company_id;
+        if (connEmail.unipile_api_key_encrypted) {
+          unipileCreds = {
+            dsn: connEmail.unipile_dsn,
+            apiKey: decryptKey(connEmail.unipile_api_key_encrypted),
+          };
+        }
         if (connEmail.team_id) {
           resolvedTeamId = connEmail.team_id;
         } else {
@@ -391,6 +397,77 @@ export const handleWebhook = async (req, res) => {
       if (ownerCompany) resolvedCompanyId = ownerCompany.id;
     }
 
+    // If Unipile sent a thin webhook (only email_id + account_id), fetch metadata from Unipile v2
+    const hasBasicFields = Boolean(
+      emailData.from_attendee || emailData.from || emailData.sender || emailData.subject
+    );
+    if (!hasBasicFields && messageId && resolvedAccountId) {
+      if (!unipileCreds && resolvedCompanyId) {
+        const [uniAcc] = await db
+          .select()
+          .from(unipile_accounts)
+          .where(eq(unipile_accounts.company_id, resolvedCompanyId))
+          .limit(1);
+        if (uniAcc?.api_key_encrypted) {
+          unipileCreds = {
+            dsn: uniAcc.unipile_dsn,
+            apiKey: decryptKey(uniAcc.api_key_encrypted),
+          };
+        }
+      }
+      if (unipileCreds?.apiKey) {
+        const fetched = await fetchUnipileEmailById({
+          dsn: unipileCreds.dsn,
+          apiKey: unipileCreds.apiKey,
+          accountId: resolvedAccountId,
+          messageId: String(messageId),
+        });
+        if (fetched.ok && fetched.data) {
+          emailData = { ...emailData, ...fetched.data };
+        }
+      }
+    }
+
+    let fromEmail = '';
+    let fromName = '';
+
+    const rawFromSource = emailData.from_attendee || emailData.from_attendees || emailData.from || emailData.sender;
+    const rawFrom = Array.isArray(rawFromSource) ? rawFromSource[0] : rawFromSource;
+
+    if (typeof rawFrom === 'object' && rawFrom !== null) {
+      fromEmail = rawFrom.identifier || rawFrom.email || rawFrom.address || '';
+      fromName = rawFrom.display_name || rawFrom.name || '';
+    } else if (typeof rawFrom === 'string') {
+      const match = rawFrom.match(/^(.*?)\s*<(.+?)>$/);
+      if (match) {
+        fromName = match[1].trim();
+        fromEmail = match[2].trim();
+      } else {
+        fromEmail = rawFrom.trim();
+      }
+    }
+
+    const rawTo = emailData.to_attendees || emailData.to || emailData.recipients;
+    const toEmail = Array.isArray(rawTo)
+      ? rawTo.map((t) => (typeof t === 'object' && t !== null ? t.identifier || t.email || t.address : t)).join(', ')
+      : (rawTo || '');
+
+    const subject = (emailData.subject || emailData.title || '').trim();
+    const body = emailData.plain_text || emailData.body_plain || emailData.body || emailData.body_html || emailData.html || emailData.text || emailData.snippet || '';
+    const plainText = String(body).replace(/<[^>]*>?/gm, '').trim();
+    const snippet = (emailData.snippet ? String(emailData.snippet).replace(/<[^>]*>?/gm, '').trim() : '') || (plainText ? plainText.slice(0, 180) : '');
+
+    // Reject empty/non-email payloads so "Unknown Sender / No Subject" ghost rows are never saved
+    if (!fromEmail && !subject && !plainText) {
+      return res.status(200).json({
+        success: true,
+        ignored: true,
+        reason: 'Webhook payload contained no sender, subject, or body.',
+      });
+    }
+
+    const finalSubject = subject || 'No Subject';
+
     // Deduplicate if Unipile retries the same webhook event
     if (messageId) {
       const [existingMail] = await db
@@ -417,7 +494,7 @@ export const handleWebhook = async (req, res) => {
     const aiTag = await classifyEmailTagWithOwnerAi({
       db,
       ownerUserId: integration.user_id,
-      subject,
+      subject: finalSubject,
       fromEmail,
       fromName,
       bodyPreview: snippet || plainText,
@@ -435,9 +512,9 @@ export const handleWebhook = async (req, res) => {
         from_email: fromEmail,
         from_name: fromName,
         to_email: toEmail,
-        subject: subject,
+        subject: finalSubject,
         snippet: snippet,
-        body: '',
+        body: plainText,
         tag: aiTag,
         reply_status: 'received',
         raw_payload: payload,
@@ -446,7 +523,7 @@ export const handleWebhook = async (req, res) => {
 
     // Invalidate cached thread emails if this incoming mail is a reply
     if (resolvedCompanyId) {
-      const cleanSubject = subject.replace(/^(re|fwd):\s*/gi, '').trim();
+      const cleanSubject = finalSubject.replace(/^(re|fwd):\s*/gi, '').trim();
       const replyRef = emailData.in_reply_to || emailData.thread_id || null;
       if (replyRef || cleanSubject) {
         const relatedInbound = await db

@@ -421,9 +421,11 @@ export const initDb = async () => {
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
+    await query(`DELETE FROM inbound_emails WHERE COALESCE(from_email, '') = '' AND COALESCE(subject, '') IN ('', 'No Subject') AND COALESCE(snippet, '') = '' AND COALESCE(body, '') = '';`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
     await query(`ALTER TABLE campaign_email_logs ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
+    await query(`DELETE FROM campaign_email_logs WHERE COALESCE(from_email, '') = '' AND COALESCE(subject, '') IN ('', 'No Subject') AND COALESCE(snippet, '') = '' AND COALESCE(body, '') = '';`);
 
     // 14b. Email Internal Notes & Comments Table
     await query(`
@@ -515,6 +517,65 @@ export const initDb = async () => {
       END
       $$;
     `);
+
+    // 18. Owner Cron Jobs & Execution Logs
+    await query(`
+      CREATE TABLE IF NOT EXISTS cron_jobs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name VARCHAR(255) NOT NULL,
+        description TEXT,
+        schedule_type VARCHAR(30) NOT NULL DEFAULT 'cron',
+        cron_expression VARCHAR(100),
+        interval_minutes INTEGER,
+        run_at TIMESTAMP WITH TIME ZONE,
+        timezone VARCHAR(100) NOT NULL DEFAULT 'UTC',
+        action_type VARCHAR(50) NOT NULL DEFAULT 'email_report',
+        target_type VARCHAR(30) NOT NULL DEFAULT 'owner',
+        target_user_id UUID,
+        target_email VARCHAR(255),
+        target_name VARCHAR(255),
+        connected_email_id UUID REFERENCES connected_emails(id) ON DELETE SET NULL,
+        subject VARCHAR(500),
+        message_template TEXT,
+        data_scope VARCHAR(50) NOT NULL DEFAULT 'all',
+        ai_enabled BOOLEAN NOT NULL DEFAULT true,
+        ai_model_id UUID REFERENCES ai_models(id) ON DELETE SET NULL,
+        ai_prompt TEXT,
+        status VARCHAR(30) NOT NULL DEFAULT 'active',
+        last_run_at TIMESTAMP WITH TIME ZONE,
+        next_run_at TIMESTAMP WITH TIME ZONE,
+        last_status VARCHAR(30),
+        last_error TEXT,
+        run_count INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_jobs_company_id ON cron_jobs(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_jobs_user_id ON cron_jobs(user_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_jobs_status_next_run ON cron_jobs(status, next_run_at);`);
+
+    await query(`
+      CREATE TABLE IF NOT EXISTS cron_job_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        cron_job_id UUID NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        status VARCHAR(30) NOT NULL,
+        action_type VARCHAR(50) NOT NULL,
+        ai_used BOOLEAN NOT NULL DEFAULT false,
+        ai_model_used VARCHAR(120),
+        recipient VARCHAR(255),
+        output_preview TEXT,
+        error_message TEXT,
+        duration_ms INTEGER,
+        executed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_job_logs_job_id ON cron_job_logs(cron_job_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_job_logs_company_id ON cron_job_logs(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_cron_job_logs_executed_at ON cron_job_logs(executed_at);`);
 
     // Fetch and print existing tables in database
     const tablesRes = await query(`
