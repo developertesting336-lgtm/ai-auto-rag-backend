@@ -7,9 +7,11 @@ import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
 import { inbound_emails, email_notes, email_reads } from '../models/emailIntegration.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { connected_emails } from '../models/connectedEmail.js';
+import { ai_models } from '../models/aiModel.js';
 import { decryptKey } from '../utils/crypto.js';
 import { getCachedJson, setCachedJson, deleteCachedKeys, deleteCachedByPattern } from '../services/redisCache.js';
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
+import { executeAiModelInference } from '../services/aiInferenceService.js';
 import { fetchUnipileEmailById, fetchUnipileEmailsList, sendUnipileEmail } from '../services/unipileService.js';
 import { eq, and, or, inArray, desc, asc, ne, isNull, sql } from 'drizzle-orm';
 
@@ -2030,6 +2032,147 @@ export const toggleCompanyEmailReadStatus = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/companies/:companyId/emails/:mailId/summarize
+ * Generates a concise spoken-friendly AI summary of the email conversation (email + reply + team notes).
+ */
+export const summarizeCompanyEmail = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const db = getDb();
+    const company = req.company;
+
+    // 1. Locate mail in campaign_email_logs or inbound_emails
+    let mailRecord = null;
+    const [campLog] = await db
+      .select({ log: campaign_email_logs })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        and(
+          eq(campaign_email_logs.id, mailId),
+          or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id))
+        )
+      )
+      .limit(1);
+
+    if (campLog) {
+      mailRecord = {
+        id: campLog.log.id,
+        from_name: campLog.log.from_name,
+        from_email: campLog.log.from_email,
+        subject: campLog.log.subject,
+        body: campLog.log.body || campLog.log.snippet || '',
+        reply_status: campLog.log.reply_status,
+        reply_text: campLog.log.ai_generated_reply || null,
+        created_at: campLog.log.created_at,
+      };
+    } else {
+      const [inbound] = await db
+        .select()
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.id, mailId),
+            or(
+              eq(inbound_emails.company_id, company.id),
+              and(isNull(inbound_emails.company_id), eq(inbound_emails.user_id, company.user_id))
+            )
+          )
+        )
+        .limit(1);
+
+      if (inbound) {
+        mailRecord = {
+          id: inbound.id,
+          from_name: inbound.from_name,
+          from_email: inbound.from_email,
+          subject: inbound.subject,
+          body: inbound.body || inbound.snippet || '',
+          reply_status: inbound.reply_status,
+          reply_text: inbound.reply_text || null,
+          created_at: inbound.created_at,
+        };
+      }
+    }
+
+    if (!mailRecord) {
+      return res.status(404).json({ success: false, error: 'Email not found in this company.' });
+    }
+
+    // 2. Load attached internal team notes & comments for full conversation context
+    const notes = await db
+      .select({
+        author_name: email_notes.author_name,
+        note_type: email_notes.note_type,
+        content: email_notes.content,
+      })
+      .from(email_notes)
+      .where(and(eq(email_notes.company_id, company.id), eq(email_notes.mail_id, mailRecord.id)))
+      .orderBy(asc(email_notes.created_at))
+      .limit(15);
+
+    // 3. Resolve owner's active AI model (or fallback to GEMINI_API_KEY)
+    const [activeModel] = await db
+      .select()
+      .from(ai_models)
+      .where(and(eq(ai_models.user_id, company.user_id), eq(ai_models.is_active, true)))
+      .orderBy(desc(ai_models.created_at))
+      .limit(1);
+
+    const apiKey = activeModel ? decryptKey(activeModel.api_key_encrypted) : process.env.GEMINI_API_KEY;
+    const provider = activeModel?.provider || 'gemini';
+    const modelName = activeModel?.model_name || 'gemini-2.5-flash';
+    const baseUrl = activeModel?.base_url || null;
+
+    if (!apiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'No active AI Model API key found for this workspace. Add one in the AI Models tab.',
+      });
+    }
+
+    const senderLabel = mailRecord.from_name
+      ? `${mailRecord.from_name} (${mailRecord.from_email})`
+      : mailRecord.from_email || 'Unknown Sender';
+
+    const notesText =
+      notes.length > 0
+        ? notes.map((n) => `- ${n.author_name || 'Teammate'} (${n.note_type}): ${n.content}`).join('\n')
+        : 'None';
+
+    const prompt = [
+      `Sender: ${senderLabel}`,
+      `Subject: ${mailRecord.subject || 'No Subject'}`,
+      `Status: ${mailRecord.reply_status || 'received'}`,
+      `\nEmail Body:\n${String(mailRecord.body || '').slice(0, 4000)}`,
+      mailRecord.reply_text ? `\nSent/Drafted Reply:\n${String(mailRecord.reply_text).slice(0, 1500)}` : '',
+      `\nInternal Team Notes:\n${notesText}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const aiResult = await executeAiModelInference({
+      provider,
+      model: modelName,
+      apiKey,
+      baseUrl,
+      temperature: 0.4,
+      systemPrompt:
+        'Summarize this email conversation in 2 to 4 clear, natural spoken sentences so a team member can listen to it out loud. Mention who wrote in, their main request or question, whether a reply or team note exists, and the suggested next step. Do not use markdown, bullet points, asterisks, or raw URLs.',
+      prompt,
+    });
+
+    return res.status(200).json({
+      success: true,
+      summary: aiResult.text?.trim() || 'No summary generated.',
+      modelUsed: `${provider}/${modelName}`,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -2051,4 +2194,5 @@ export default {
   assignCompanyEmail,
   replyCompanyEmail,
   toggleCompanyEmailReadStatus,
+  summarizeCompanyEmail,
 };

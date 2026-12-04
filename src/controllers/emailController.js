@@ -4,6 +4,7 @@ import { email_integrations, inbound_emails } from '../models/emailIntegration.j
 import { connected_emails } from '../models/connectedEmail.js';
 import { email_campaigns } from '../models/campaign.js';
 import { companies } from '../models/company.js';
+import { users } from '../models/user.js';
 import { eq, and, desc, or, sql } from 'drizzle-orm';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
@@ -37,8 +38,22 @@ export const getUnipileSettings = async (req, res, next) => {
       .where(and(eq(email_integrations.user_id, req.user.id), eq(email_integrations.provider, 'unipile')))
       .limit(1);
 
-    // If user has no record or missing webhook_token, auto-generate a unique one and store in DB
+    // If user has no record or missing webhook_token, auto-generate a unique one ONLY for platform owners in `users`
     if (!settings) {
+      const [platformUser] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, req.user.id))
+        .limit(1);
+
+      if (!platformUser) {
+        return res.status(200).json({
+          success: true,
+          settings: null,
+          message: 'Webhook integration is managed by the company owner.',
+        });
+      }
+
       let token = generateWebhookToken();
       for (let attempt = 0; attempt < 5; attempt++) {
         const [dup] = await db
@@ -175,26 +190,26 @@ export const saveUnipileSettings = async (req, res, next) => {
       ? `${savedRecord.api_key.slice(0, 4)}••••${savedRecord.api_key.slice(-4)}`
       : (savedRecord.api_key ? '••••••••' : '');
 
-const dedicatedWebhookUrl = `${baseUrl}/api/email/webhook/${savedRecord.webhook_token}`;
+    const dedicatedWebhookUrl = `${baseUrl}/api/email/webhook/${savedRecord.webhook_token}`;
 
-return res.status(200).json({
-  success: true,
-  message: 'Unipile configuration updated successfully.',
-  settings: {
-    id: savedRecord.id,
-    provider: savedRecord.provider,
-    api_key_masked: maskedKey,
-    webhook_token: savedRecord.webhook_token,
-    webhook_url: dedicatedWebhookUrl,
-    account_id: savedRecord.account_id,
-    ai_prompt: savedRecord.ai_prompt || '',
-    is_active: savedRecord.is_active,
-    updated_at: savedRecord.updated_at,
-  },
-});
+    return res.status(200).json({
+      success: true,
+      message: 'Unipile configuration updated successfully.',
+      settings: {
+        id: savedRecord.id,
+        provider: savedRecord.provider,
+        api_key_masked: maskedKey,
+        webhook_token: savedRecord.webhook_token,
+        webhook_url: dedicatedWebhookUrl,
+        account_id: savedRecord.account_id,
+        ai_prompt: savedRecord.ai_prompt || '',
+        is_active: savedRecord.is_active,
+        updated_at: savedRecord.updated_at,
+      },
+    });
   } catch (err) {
-  next(err);
-}
+    next(err);
+  }
 };
 
 /**
@@ -641,7 +656,7 @@ export const handleWebhook = async (req, res) => {
         }
       }
 
-      console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
+      // console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
 
       return res.status(200).json({
         success: true,
