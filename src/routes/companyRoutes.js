@@ -63,6 +63,13 @@ import {
   getCompanyAuditLogs,
   retryCompanyAuditLog,
 } from '../controllers/auditLogController.js';
+import {
+  getReplyTemplates,
+  createReplyTemplate,
+  updateReplyTemplate,
+  deleteReplyTemplate,
+  applyEmailMacro,
+} from '../controllers/replyTemplateController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -151,5 +158,12 @@ router.get('/:companyId/cron-jobs/:jobId/logs', requireCompanyRole('owner'), get
 // Owner-only Webhook Delivery Monitor & Activity Audit Logs
 router.get('/:companyId/audit-logs', requireCompanyRole('owner'), getCompanyAuditLogs);
 router.post('/:companyId/audit-logs/:logId/retry', requireCompanyRole('owner'), retryCompanyAuditLog);
+
+// Quick-Reply Templates & One-Click Macros
+router.get('/:companyId/templates', requireCompanyRole('owner', 'admin', 'employee'), getReplyTemplates);
+router.post('/:companyId/templates', requireCompanyRole('owner', 'admin'), createReplyTemplate);
+router.put('/:companyId/templates/:templateId', requireCompanyRole('owner', 'admin'), updateReplyTemplate);
+router.delete('/:companyId/templates/:templateId', requireCompanyRole('owner', 'admin'), deleteReplyTemplate);
+router.post('/:companyId/emails/:mailId/apply-macro', requireCompanyRole('owner', 'admin', 'employee'), applyEmailMacro);
 
 export default router;

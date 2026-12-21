@@ -5,10 +5,47 @@ import { chatbot_api_keys } from '../models/chatbotApiKey.js';
 import { api_keys } from '../models/apiKey.js';
 import { ai_models } from '../models/aiModel.js';
 import { decryptKey } from '../utils/crypto.js';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, asc } from 'drizzle-orm';
 import { generateEmbeddings } from '../services/embeddingService.js';
 import { querySimilarPolicyChunks } from '../services/pineconeService.js';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
+import { inbound_emails } from '../models/emailIntegration.js';
+import { teams } from '../models/team.js';
+import { broadcastCompanyEvent } from '../services/realtimeInboxService.js';
+import { logActivityAudit } from '../services/auditLogService.js';
+
+async function resolveCompanyByChatbotApiKey(db, apiKey) {
+  if (!apiKey || typeof apiKey !== 'string') return null;
+  const trimmed = apiKey.trim();
+  const [foundCompany] = await db
+    .select()
+    .from(companies)
+    .where(eq(companies.api_key, trimmed))
+    .limit(1);
+
+  if (foundCompany) return foundCompany;
+
+  const [foundKey] = await db
+    .select()
+    .from(chatbot_api_keys)
+    .where(and(eq(chatbot_api_keys.api_key, trimmed), eq(chatbot_api_keys.is_active, true)))
+    .limit(1);
+
+  if (!foundKey) return null;
+
+  const [comp] = await db
+    .select()
+    .from(companies)
+    .where(eq(companies.id, foundKey.company_id))
+    .limit(1);
+
+  db.update(chatbot_api_keys)
+    .set({ last_used_at: new Date() })
+    .where(eq(chatbot_api_keys.id, foundKey.id))
+    .catch(() => {});
+
+  return comp || null;
+}
 
 /**
  * Public Chatbot Query Endpoint
@@ -42,38 +79,7 @@ export const queryChatbot = async (req, res, next) => {
     const db = getDb();
 
     // 1. Authenticate API Key and find Company (Checks company primary key OR generated chatbot_api_keys)
-    let company = null;
-
-    const [foundCompany] = await db
-      .select()
-      .from(companies)
-      .where(eq(companies.api_key, apiKey.trim()))
-      .limit(1);
-
-    if (foundCompany) {
-      company = foundCompany;
-    } else {
-      const [foundKey] = await db
-        .select()
-        .from(chatbot_api_keys)
-        .where(and(eq(chatbot_api_keys.api_key, apiKey.trim()), eq(chatbot_api_keys.is_active, true)))
-        .limit(1);
-
-      if (foundKey) {
-        const [comp] = await db
-          .select()
-          .from(companies)
-          .where(eq(companies.id, foundKey.company_id))
-          .limit(1);
-        company = comp;
-
-        // Update last_used_at timestamp in background
-        db.update(chatbot_api_keys)
-          .set({ last_used_at: new Date() })
-          .where(eq(chatbot_api_keys.id, foundKey.id))
-          .catch(() => {});
-      }
-    }
+    const company = await resolveCompanyByChatbotApiKey(db, apiKey);
 
     if (!company) {
       return res.status(401).json({
@@ -326,6 +332,13 @@ ${contextText}
     }
 
     const durationMs = Date.now() - startTime;
+    const lowerAnswer = String(answer || '').toLowerCase();
+    const needsHandoff =
+      policyCount === 0 ||
+      matches.length === 0 ||
+      /not found in|do not have|don't have|cannot answer|can't answer|human support|contact support|speak with a human|unable to/.test(
+        lowerAnswer
+      );
 
     return res.status(200).json({
       success: true,
@@ -333,8 +346,191 @@ ${contextText}
       policy: targetPolicy?.title || null,
       policy_id: targetPolicy?.id || null,
       response: answer,
+      needsHandoff,
       sources: matches.map((m) => ({ title: m.title, file_name: m.file_name, score: m.score })),
       durationMs,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * Public Chatbot-to-Inbox Human Handoff Endpoint
+ * Converts a website chatbot conversation into an open ticket in the assigned team's inbox.
+ * POST /api/chatbot/handoff
+ */
+export const createChatbotHandoff = async (req, res, next) => {
+  try {
+    const apiKey =
+      req.headers['x-api-key'] ||
+      req.headers['authorization']?.replace(/^Bearer\s+/i, '') ||
+      req.query.api_key ||
+      req.body?.api_key;
+
+    if (!apiKey) {
+      return res.status(401).json({
+        success: false,
+        error: 'Missing API key. Provide "x-api-key" header.',
+      });
+    }
+
+    const db = getDb();
+    const company = await resolveCompanyByChatbotApiKey(db, apiKey);
+    if (!company) {
+      return res.status(401).json({
+        success: false,
+        error: 'Invalid or revoked chatbot API key.',
+      });
+    }
+
+    const {
+      visitor_name = 'Website Visitor',
+      visitor_email = '',
+      subject = '',
+      transcript = [],
+      reason = 'visitor_requested',
+      team_id = null,
+      policy_title = null,
+    } = req.body || {};
+
+    // Resolve target team (provided team_id, else Support/first team in company)
+    let resolvedTeamId = null;
+    let resolvedTeamName = null;
+    const companyTeamsList = await db
+      .select({ id: teams.id, name: teams.name })
+      .from(teams)
+      .where(eq(teams.company_id, company.id))
+      .orderBy(asc(teams.created_at));
+
+    if (team_id) {
+      const matched = companyTeamsList.find((t) => t.id === team_id);
+      if (matched) {
+        resolvedTeamId = matched.id;
+        resolvedTeamName = matched.name;
+      }
+    }
+    if (!resolvedTeamId && companyTeamsList.length > 0) {
+      const supportTeam =
+        companyTeamsList.find((t) => /support|help|service|sales/i.test(t.name)) || companyTeamsList[0];
+      resolvedTeamId = supportTeam.id;
+      resolvedTeamName = supportTeam.name;
+    }
+
+    const formattedTranscript = Array.isArray(transcript)
+      ? transcript
+          .filter((m) => m && m.text)
+          .map((m) => `[${m.role === 'user' ? 'Visitor' : 'AI Bot'}]: ${String(m.text).trim()}`)
+          .join('\n\n')
+      : String(transcript || '').trim();
+
+    if (!formattedTranscript) {
+      return res.status(400).json({
+        success: false,
+        error: 'Chat transcript is required to escalate to a human agent.',
+      });
+    }
+
+    const lastUserMessage = Array.isArray(transcript)
+      ? [...transcript].reverse().find((m) => m && m.role === 'user' && m.text)?.text || ''
+      : '';
+
+    const cleanVisitorName = String(visitor_name || 'Website Visitor').trim();
+    const cleanVisitorEmail = String(visitor_email || '').trim() || 'visitor@website-chat.local';
+    const ticketSubject =
+      (subject && String(subject).trim()) ||
+      `[Chat Handoff] ${
+        lastUserMessage
+          ? String(lastUserMessage).replace(/\s+/g, ' ').trim().slice(0, 72)
+          : 'Visitor Requested Human Support'
+      }`;
+
+    const fullBody = [
+      `Website Chatbot Escalation (${reason === 'ai_unanswered' ? 'AI could not answer' : 'Visitor requested human support'})`,
+      `Visitor Name: ${cleanVisitorName}`,
+      `Visitor Email: ${cleanVisitorEmail}`,
+      policy_title ? `Policy Context: ${policy_title}` : null,
+      resolvedTeamName ? `Assigned Team: ${resolvedTeamName}` : null,
+      `\n--- FULL CHAT TRANSCRIPT ---\n${formattedTranscript}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const snippet = (lastUserMessage || formattedTranscript).replace(/\s+/g, ' ').trim().slice(0, 180);
+
+    const [savedTicket] = await db
+      .insert(inbound_emails)
+      .values({
+        user_id: company.user_id,
+        company_id: company.id,
+        team_id: resolvedTeamId,
+        account_id: null,
+        message_id: `chat_handoff_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        from_email: cleanVisitorEmail,
+        from_name: `${cleanVisitorName} (Website Chat)`,
+        to_email: company.name,
+        subject: ticketSubject,
+        snippet,
+        body: fullBody,
+        tag: 'Human Handoff',
+        inbox_state: 'open',
+        reply_status: 'received',
+        raw_payload: {
+          source: 'website_chatbot',
+          reason,
+          visitor_name: cleanVisitorName,
+          visitor_email: cleanVisitorEmail,
+          policy_title,
+          transcript,
+        },
+      })
+      .returning();
+
+    broadcastCompanyEvent(company.id, 'new_email', {
+      email: {
+        id: savedTicket.id,
+        source: 'inbound',
+        campaign_id: null,
+        campaign_name: 'Website Chatbot Handoff',
+        team_id: savedTicket.team_id || null,
+        team_name: resolvedTeamName || null,
+        message_id: savedTicket.message_id,
+        account_id: null,
+        from_email: savedTicket.from_email,
+        from_name: savedTicket.from_name,
+        to_email: savedTicket.to_email,
+        subject: savedTicket.subject,
+        snippet: savedTicket.snippet,
+        body: savedTicket.body,
+        tag: savedTicket.tag,
+        assigned_to: null,
+        inbox_state: 'open',
+        reply_status: 'received',
+        is_read: false,
+        notes_count: 0,
+        created_at: savedTicket.created_at,
+      },
+    });
+
+    await logActivityAudit({
+      companyId: company.id,
+      userId: company.user_id,
+      category: 'team_action',
+      action: 'chatbot_handoff',
+      status: 'success',
+      actorName: cleanVisitorName,
+      actorEmail: cleanVisitorEmail,
+      targetId: savedTicket.id,
+      summary: `Chatbot conversation escalated to ${resolvedTeamName || 'Inbox'} by ${cleanVisitorName}: "${ticketSubject}"`,
+      payload: { ticketId: savedTicket.id, reason, teamId: resolvedTeamId, teamName: resolvedTeamName },
+    });
+
+    return res.status(201).json({
+      success: true,
+      ticketId: savedTicket.id,
+      teamId: resolvedTeamId,
+      teamName: resolvedTeamName,
+      message: `Your conversation has been transferred to ${resolvedTeamName ? `the ${resolvedTeamName} team` : 'our support team'}.`,
     });
   } catch (err) {
     next(err);

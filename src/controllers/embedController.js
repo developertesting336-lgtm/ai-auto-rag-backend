@@ -5,6 +5,7 @@ export const serveChatbotWidget = (req, res) => {
   const host = req.get('host');
   const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
   const apiUrl = `${protocol}://${host}/api/chatbot/query`;
+  const handoffApiUrl = `${protocol}://${host}/api/chatbot/handoff`;
 
   const script = `
 (function() {
@@ -13,7 +14,9 @@ export const serveChatbotWidget = (req, res) => {
   const companyAttr = currentScript ? (currentScript.getAttribute('data-company') || '') : '';
   const policyAttr = currentScript ? (currentScript.getAttribute('data-policy') || '') : '';
   const policyIdAttr = currentScript ? (currentScript.getAttribute('data-policy-id') || '') : '';
+  const teamIdAttr = currentScript ? (currentScript.getAttribute('data-team-id') || '') : '';
   const apiEndpoint = currentScript ? (currentScript.getAttribute('data-api-endpoint') || '${apiUrl}') : '${apiUrl}';
+  const handoffEndpoint = apiEndpoint.replace(/\\/query(\\?.*)?$/, '/handoff') || '${handoffApiUrl}';
 
   if (!apiKey) {
     console.error('[AutoFlow Chatbot] Missing data-api-key attribute on script tag.');
@@ -167,6 +170,42 @@ export const serveChatbotWidget = (req, res) => {
       opacity: 0.5;
       cursor: not-allowed;
     }
+    .af-handoff-btn {
+      background: #312e81;
+      color: #e0e7ff;
+      border: 1px solid #4338ca;
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .af-handoff-btn:hover {
+      background: #3730a3;
+    }
+    #autoflow-handoff-panel {
+      display: none;
+      padding: 12px;
+      background: #18181b;
+      border-top: 1px solid #27272a;
+      flex-direction: column;
+      gap: 8px;
+    }
+    #autoflow-handoff-panel input {
+      background: #09090b;
+      border: 1px solid #27272a;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 12px;
+      color: #fafafa;
+      outline: none;
+    }
+    .af-handoff-actions {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+    }
   \`;
   document.head.appendChild(style);
 
@@ -178,13 +217,25 @@ export const serveChatbotWidget = (req, res) => {
           <h4 id="autoflow-chat-title">\${initialTitle}</h4>
           <p id="autoflow-chat-sub">\${initialSub}</p>
         </div>
-        <button id="autoflow-chat-close" aria-label="Close chat">✕</button>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" id="autoflow-talk-human-btn" class="af-handoff-btn">Talk to Human</button>
+          <button id="autoflow-chat-close" aria-label="Close chat">✕</button>
+        </div>
       </div>
       <div id="autoflow-chat-messages">
         <div class="af-msg af-msg-bot">
           \${initialGreeting}
         </div>
       </div>
+      <form id="autoflow-handoff-panel">
+        <div style="font-size:11px;font-weight:600;color:#c7d2fe;">Connect with a Human Agent</div>
+        <input id="autoflow-handoff-name" type="text" placeholder="Your name *" required />
+        <input id="autoflow-handoff-email" type="email" placeholder="Your email *" required />
+        <div class="af-handoff-actions">
+          <button type="button" id="autoflow-handoff-cancel" style="background:#27272a;color:#e4e4e7;border:none;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer;">Cancel</button>
+          <button type="submit" id="autoflow-handoff-submit" style="background:#4f46e5;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:11px;font-weight:600;cursor:pointer;">Send to Team</button>
+        </div>
+      </form>
       <form id="autoflow-chat-form">
         <input id="autoflow-chat-input" placeholder="Ask a question..." autocomplete="off" />
         <button type="submit" id="autoflow-chat-send">Send</button>
@@ -205,6 +256,71 @@ export const serveChatbotWidget = (req, res) => {
   const input = container.querySelector('#autoflow-chat-input');
   const messages = container.querySelector('#autoflow-chat-messages');
   const sendBtn = container.querySelector('#autoflow-chat-send');
+  const talkHumanBtn = container.querySelector('#autoflow-talk-human-btn');
+  const handoffPanel = container.querySelector('#autoflow-handoff-panel');
+  const handoffNameInput = container.querySelector('#autoflow-handoff-name');
+  const handoffEmailInput = container.querySelector('#autoflow-handoff-email');
+  const handoffCancel = container.querySelector('#autoflow-handoff-cancel');
+  const handoffSubmit = container.querySelector('#autoflow-handoff-submit');
+
+  const chatTranscript = [{ role: 'assistant', text: initialGreeting }];
+  let pendingHandoffReason = 'visitor_requested';
+
+  function openHandoffForm(reason) {
+    pendingHandoffReason = reason || 'visitor_requested';
+    handoffPanel.style.display = 'flex';
+    handoffNameInput.focus();
+  }
+
+  talkHumanBtn.addEventListener('click', () => openHandoffForm('visitor_requested'));
+  handoffCancel.addEventListener('click', () => {
+    handoffPanel.style.display = 'none';
+  });
+
+  handoffPanel.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const vName = handoffNameInput.value.trim();
+    const vEmail = handoffEmailInput.value.trim();
+    if (!vName || !vEmail) return;
+    handoffSubmit.disabled = true;
+    handoffSubmit.textContent = 'Sending...';
+    try {
+      const res = await fetch(handoffEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          visitor_name: vName,
+          visitor_email: vEmail,
+          transcript: chatTranscript,
+          reason: pendingHandoffReason,
+          team_id: teamIdAttr || null,
+          policy_title: policyAttr || null,
+        }),
+      });
+      const data = await res.json();
+      const notice = document.createElement('div');
+      notice.className = 'af-msg af-msg-bot';
+      notice.textContent = data.success
+        ? '✓ ' + (data.message || 'Your chat has been transferred to our support team. We will reply via email shortly!')
+        : (data.error || 'Unable to connect to a human agent right now.');
+      messages.appendChild(notice);
+      handoffPanel.style.display = 'none';
+      handoffNameInput.value = '';
+      handoffEmailInput.value = '';
+      messages.scrollTop = messages.scrollHeight;
+    } catch {
+      const errMsg = document.createElement('div');
+      errMsg.className = 'af-msg af-msg-bot';
+      errMsg.textContent = 'Connection error while transferring to support.';
+      messages.appendChild(errMsg);
+    } finally {
+      handoffSubmit.disabled = false;
+      handoffSubmit.textContent = 'Send to Team';
+    }
+  });
 
   btn.addEventListener('click', () => {
     const isHidden = win.style.display === 'none' || !win.style.display;
@@ -226,6 +342,7 @@ export const serveChatbotWidget = (req, res) => {
     userMsg.className = 'af-msg af-msg-user';
     userMsg.textContent = query;
     messages.appendChild(userMsg);
+    chatTranscript.push({ role: 'user', text: query });
     input.value = '';
     sendBtn.disabled = true;
 
@@ -261,12 +378,23 @@ export const serveChatbotWidget = (req, res) => {
           if (subEl) subEl.textContent = 'Official ' + data.company + ' Knowledge Base';
         }
         botMsg.textContent = data.response;
+        chatTranscript.push({ role: 'assistant', text: data.response });
         if (data.sources && data.sources.length > 0) {
           const sourcesDiv = document.createElement('div');
           sourcesDiv.className = 'af-sources';
           const titles = data.sources.map(s => s.title || s.file_name).slice(0, 2).join(', ');
           sourcesDiv.textContent = 'Referenced: ' + titles;
           botMsg.appendChild(sourcesDiv);
+        }
+        if (data.needsHandoff) {
+          const escBtn = document.createElement('button');
+          escBtn.type = 'button';
+          escBtn.className = 'af-handoff-btn';
+          escBtn.style.marginTop = '8px';
+          escBtn.textContent = 'Talk to a Human Agent →';
+          escBtn.addEventListener('click', () => openHandoffForm('ai_unanswered'));
+          botMsg.appendChild(document.createElement('br'));
+          botMsg.appendChild(escBtn);
         }
       } else {
         botMsg.textContent = data.error || 'Sorry, I was unable to retrieve an answer.';

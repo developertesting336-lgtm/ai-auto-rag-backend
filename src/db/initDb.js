@@ -626,6 +626,26 @@ export const initDb = async () => {
     await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_status ON activity_audit_logs(status);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON activity_audit_logs(created_at);`);
 
+    // 20. Quick-Reply Templates & One-Click Macros
+    await query(`
+      CREATE TABLE IF NOT EXISTS reply_templates (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        created_by UUID,
+        title VARCHAR(120) NOT NULL,
+        shortcut VARCHAR(60),
+        body TEXT NOT NULL,
+        is_macro BOOLEAN NOT NULL DEFAULT FALSE,
+        macro_tag VARCHAR(100),
+        macro_assign_to UUID,
+        macro_resolve BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_reply_templates_company_id ON reply_templates(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_reply_templates_is_macro ON reply_templates(is_macro);`);
+
     // Fetch and print existing tables in database
     const tablesRes = await query(`
       SELECT table_name 
