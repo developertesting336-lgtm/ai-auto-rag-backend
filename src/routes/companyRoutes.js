@@ -32,6 +32,11 @@ import {
   replyCompanyEmail,
   toggleCompanyEmailReadStatus,
   summarizeCompanyEmail,
+  draftCompanyEmailReply,
+  streamCompanyInboxEvents,
+  updateCompanyEmailPresence,
+  downloadCompanyEmailAttachment,
+  getCompanyAnalytics,
 } from '../controllers/memberTeamController.js';
 import {
   getConnectedEmails,
@@ -54,6 +59,10 @@ import {
   runCronJobNow,
   getCronJobLogs,
 } from '../controllers/cronJobController.js';
+import {
+  getCompanyAuditLogs,
+  retryCompanyAuditLog,
+} from '../controllers/auditLogController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -103,6 +112,10 @@ router.post('/:companyId/teams/:teamId/emails', requireCompanyRole('owner', 'adm
 router.delete('/:companyId/teams/:teamId/emails/:connectedEmailId', requireCompanyRole('owner', 'admin'), removeTeamEmail);
 
 // Company & Team Incoming Mails (Accessible to owner, admin, and employee)
+router.get('/:companyId/analytics', requireCompanyRole('owner', 'admin'), getCompanyAnalytics);
+router.get('/:companyId/events', requireCompanyRole('owner', 'admin', 'employee'), streamCompanyInboxEvents);
+router.post('/:companyId/emails/:mailId/presence', requireCompanyRole('owner', 'admin', 'employee'), updateCompanyEmailPresence);
+router.get('/:companyId/emails/:mailId/attachments/:attachmentId', requireCompanyRole('owner', 'admin', 'employee'), downloadCompanyEmailAttachment);
 router.get('/:companyId/emails', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmails);
 router.post('/:companyId/emails/sync', requireCompanyRole('owner', 'admin', 'employee'), syncCompanyEmailsFromUnipile);
 router.get('/:companyId/emails/:mailId', requireCompanyRole('owner', 'admin', 'employee'), getCompanyEmailById);
@@ -111,6 +124,7 @@ router.post('/:companyId/emails/:mailId/notes', requireCompanyRole('owner', 'adm
 router.patch('/:companyId/emails/:mailId/assign', requireCompanyRole('owner', 'admin', 'employee'), assignCompanyEmail);
 router.patch('/:companyId/emails/:mailId/read', requireCompanyRole('owner', 'admin', 'employee'), toggleCompanyEmailReadStatus);
 router.post('/:companyId/emails/:mailId/summarize', requireCompanyRole('owner', 'admin', 'employee'), summarizeCompanyEmail);
+router.post('/:companyId/emails/:mailId/draft-reply', requireCompanyRole('owner', 'admin', 'employee'), draftCompanyEmailReply);
 router.post('/:companyId/emails/:mailId/reply', requireCompanyRole('owner', 'admin', 'employee'), upload.array('attachments', 10), replyCompanyEmail);
 
 // Connected Emails (Strictly Owner-only per company)
@@ -133,5 +147,9 @@ router.put('/:companyId/cron-jobs/:jobId', requireCompanyRole('owner'), updateCr
 router.delete('/:companyId/cron-jobs/:jobId', requireCompanyRole('owner'), deleteCronJob);
 router.post('/:companyId/cron-jobs/:jobId/run', requireCompanyRole('owner'), runCronJobNow);
 router.get('/:companyId/cron-jobs/:jobId/logs', requireCompanyRole('owner'), getCronJobLogs);
+
+// Owner-only Webhook Delivery Monitor & Activity Audit Logs
+router.get('/:companyId/audit-logs', requireCompanyRole('owner'), getCompanyAuditLogs);
+router.post('/:companyId/audit-logs/:logId/retry', requireCompanyRole('owner'), retryCompanyAuditLog);
 
 export default router;

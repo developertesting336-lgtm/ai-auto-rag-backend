@@ -10,6 +10,8 @@ import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
 import { deleteCachedKeys } from '../services/redisCache.js';
 import { fetchUnipileEmailById } from '../services/unipileService.js';
+import { broadcastCompanyEvent } from '../services/realtimeInboxService.js';
+import { logActivityAudit } from '../services/auditLogService.js';
 
 const inFlightWebhookKeys = new Set();
 import { unipile_accounts } from '../models/unipileAccount.js';
@@ -657,6 +659,59 @@ export const handleWebhook = async (req, res) => {
       }
 
       // console.log(`[Unipile Webhook] Stored inbound email from "${fromEmail}" (Subject: "${subject}") for user ${integration.user_id}`);
+
+      if (resolvedCompanyId) {
+        broadcastCompanyEvent(resolvedCompanyId, 'new_email', {
+          email: {
+            id: savedInbound.id,
+            source: 'inbound',
+            campaign_id: null,
+            campaign_name: 'Unipile Inbox',
+            team_id: savedInbound.team_id || null,
+            message_id: savedInbound.message_id || null,
+            account_id: savedInbound.account_id || null,
+            from_email: savedInbound.from_email || '',
+            from_name: savedInbound.from_name || '',
+            to_email: savedInbound.to_email || '',
+            subject: savedInbound.subject || 'No Subject',
+            snippet: savedInbound.snippet || '',
+            body: savedInbound.body || savedInbound.snippet || '',
+            tag: savedInbound.tag || null,
+            assigned_to: null,
+            inbox_state: 'open',
+            reply_status: 'received',
+            is_read: false,
+            notes_count: 0,
+            created_at: savedInbound.created_at,
+          },
+        });
+      }
+
+      await logActivityAudit({
+        companyId: resolvedCompanyId,
+        userId: integration.user_id,
+        category: 'webhook',
+        action: 'unipile_webhook',
+        status: 'success',
+        actorName: fromName || fromEmail || 'Unipile',
+        actorEmail: fromEmail || null,
+        targetId: token || integration.webhook_token || savedInbound.id,
+        summary: `Inbound email webhook received from ${fromEmail || 'Unknown'} — "${finalSubject}"`,
+        payload: { _webhookToken: token || integration.webhook_token || null, body: payload },
+      });
+
+      if (aiTag) {
+        await logActivityAudit({
+          companyId: resolvedCompanyId,
+          userId: integration.user_id,
+          category: 'ai_execution',
+          action: 'ai_classification',
+          status: 'success',
+          targetId: savedInbound.id,
+          summary: `AI classified email "${finalSubject}" as [${aiTag}]`,
+          payload: { mailId: savedInbound.id, tag: aiTag, subject: finalSubject, fromEmail },
+        });
+      }
 
       return res.status(200).json({
         success: true,

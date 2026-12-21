@@ -599,6 +599,33 @@ export const initDb = async () => {
     await query(`CREATE INDEX IF NOT EXISTS idx_cron_job_logs_company_id ON cron_job_logs(company_id);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_cron_job_logs_executed_at ON cron_job_logs(executed_at);`);
 
+    // 19. Owner Webhook & Activity Audit Logs
+    await query(`
+      CREATE TABLE IF NOT EXISTS activity_audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID REFERENCES companies(id) ON DELETE CASCADE,
+        user_id UUID,
+        category VARCHAR(50) NOT NULL,
+        action VARCHAR(100) NOT NULL,
+        status VARCHAR(30) NOT NULL DEFAULT 'success',
+        actor_name VARCHAR(255),
+        actor_email VARCHAR(255),
+        actor_role VARCHAR(50),
+        target_id VARCHAR(255),
+        summary TEXT NOT NULL,
+        payload JSONB,
+        error_message TEXT,
+        retryable BOOLEAN NOT NULL DEFAULT false,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        last_retried_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_company_id ON activity_audit_logs(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_category ON activity_audit_logs(category);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_status ON activity_audit_logs(status);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON activity_audit_logs(created_at);`);
+
     // Fetch and print existing tables in database
     const tablesRes = await query(`
       SELECT table_name 

@@ -8,16 +8,86 @@ import { inbound_emails, email_notes, email_reads } from '../models/emailIntegra
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { connected_emails } from '../models/connectedEmail.js';
 import { ai_models } from '../models/aiModel.js';
+import { company_policies } from '../models/company.js';
 import { decryptKey } from '../utils/crypto.js';
 import { getCachedJson, setCachedJson, deleteCachedKeys, deleteCachedByPattern } from '../services/redisCache.js';
 import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js';
 import { executeAiModelInference } from '../services/aiInferenceService.js';
-import { fetchUnipileEmailById, fetchUnipileEmailsList, sendUnipileEmail } from '../services/unipileService.js';
+import { generateEmbeddings } from '../services/embeddingService.js';
+import { querySimilarPolicyChunks } from '../services/pineconeService.js';
+import { fetchUnipileEmailById, fetchUnipileEmailsList, sendUnipileEmail, fetchUnipileAttachment } from '../services/unipileService.js';
+import { registerSseClient, setMailPresence, broadcastCompanyEvent } from '../services/realtimeInboxService.js';
+import { logActivityAudit } from '../services/auditLogService.js';
 import { eq, and, or, inArray, desc, asc, ne, isNull, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ASSIGNABLE_ROLES = ['admin', 'employee'];
 const VALID_STATUSES = ['active', 'invited', 'disabled'];
+
+function normalizeThreadSubject(subject) {
+  return String(subject || '')
+    .replace(/^((re|fwd|fw)\s*:\s*)+/gi, '')
+    .trim()
+    .toLowerCase();
+}
+
+function extractThreadInfo(rawPayload, subject, fallbackId) {
+  const emailObj =
+    rawPayload?.payload?.email ||
+    rawPayload?.payload?.message ||
+    rawPayload?.email ||
+    rawPayload?.message ||
+    rawPayload?.data ||
+    rawPayload ||
+    {};
+
+  const threadId = emailObj?.thread_id || rawPayload?.thread_id || null;
+  const rawReplyTo = emailObj?.in_reply_to || rawPayload?.in_reply_to || null;
+  const inReplyTo =
+    typeof rawReplyTo === 'object' && rawReplyTo !== null
+      ? rawReplyTo.message_id || rawReplyTo.id || null
+      : rawReplyTo;
+
+  const cleanSubj = normalizeThreadSubject(subject);
+  const thread_key = threadId
+    ? `thread:${threadId}`
+    : cleanSubj && cleanSubj !== 'no subject'
+    ? `subj:${cleanSubj}`
+    : `id:${fallbackId}`;
+
+  return {
+    thread_key,
+    in_reply_to: inReplyTo ? String(inReplyTo) : null,
+  };
+}
+
+function extractAttachmentsFromPayload(rawPayload, unipileLive = null) {
+  const emailObj =
+    rawPayload?.payload?.email ||
+    rawPayload?.payload?.message ||
+    rawPayload?.email ||
+    rawPayload?.message ||
+    rawPayload?.data ||
+    rawPayload ||
+    {};
+
+  const rawList = Array.isArray(unipileLive?.attachments) && unipileLive.attachments.length > 0
+    ? unipileLive.attachments
+    : Array.isArray(emailObj?.attachments)
+    ? emailObj.attachments
+    : Array.isArray(rawPayload?.attachments)
+    ? rawPayload.attachments
+    : [];
+
+  return rawList
+    .filter(Boolean)
+    .map((att, idx) => ({
+      id: String(att.id || att.attachment_id || att.part_id || idx),
+      name: String(att.name || att.filename || att.file_name || `attachment-${idx + 1}`),
+      content_type: String(att.content_type || att.mime_type || att.mimetype || 'application/octet-stream'),
+      size: Number(att.size || att.file_size || 0) || undefined,
+    }));
+}
 
 let emailReadsTableReady = false;
 async function ensureEmailReadsTable(db) {
@@ -366,6 +436,27 @@ export const updateCompanyMember = async (req, res, next) => {
     }
 
     await invalidateMemberTeamCaches(company.id);
+
+    if (updates.role || updates.status) {
+      await logActivityAudit({
+        companyId: company.id,
+        userId: company.user_id,
+        category: 'team_action',
+        action: updates.role ? 'role_updated' : 'member_status_updated',
+        status: 'success',
+        actorName: req.user.name || req.user.email,
+        actorEmail: req.user.email,
+        actorRole: req.companyRole,
+        targetId: memberId,
+        summary: `Updated member ${updated.name || updated.email}: ${[
+          updates.role ? `role → ${updates.role}` : null,
+          updates.status ? `status → ${updates.status}` : null,
+        ]
+          .filter(Boolean)
+          .join(', ')}`,
+        payload: { memberId, memberEmail: updated.email, updates: { role: updates.role, status: updates.status } },
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -939,6 +1030,7 @@ export const getCompanyEmails = async (req, res, next) => {
         reply_status: campaign_email_logs.reply_status,
         ai_generated_reply: campaign_email_logs.ai_generated_reply,
         ai_model_used: campaign_email_logs.ai_model_used,
+        raw_payload: campaign_email_logs.raw_payload,
         created_at: campaign_email_logs.created_at,
       })
       .from(campaign_email_logs)
@@ -971,6 +1063,7 @@ export const getCompanyEmails = async (req, res, next) => {
         inbox_state: inbound_emails.inbox_state,
         reply_status: inbound_emails.reply_status,
         reply_text: inbound_emails.reply_text,
+        raw_payload: inbound_emails.raw_payload,
         created_at: inbound_emails.created_at,
       })
       .from(inbound_emails)
@@ -984,58 +1077,74 @@ export const getCompanyEmails = async (req, res, next) => {
       .limit(100);
 
     let unified = [
-      ...campaignLogs.map((l) => ({
-        id: l.id,
-        source: 'campaign',
-        campaign_id: l.campaign_id,
-        campaign_name: l.campaign_name,
-        team_id: l.team_id || null,
-        team_name: l.team_id ? (teamMap.get(l.team_id)?.name || null) : null,
-        team_reply_goal_minutes: l.team_id ? (teamMap.get(l.team_id)?.reply_goal_minutes ?? null) : null,
-        message_id: l.message_id || null,
-        account_id: l.account_id || null,
-        from_email: l.from_email || '',
-        from_name: l.from_name || '',
-        to_email: l.to_email || '',
-        subject: l.subject || 'No Subject',
-        snippet: l.snippet || '',
-        body: l.body || l.snippet || '',
-        tag: l.tag || null,
-        assigned_to: l.assigned_to || null,
-        assigned_to_name: l.assigned_to ? (memberMap.get(l.assigned_to)?.name || memberMap.get(l.assigned_to)?.email?.split('@')[0] || null) : null,
-        assigned_to_email: l.assigned_to ? (memberMap.get(l.assigned_to)?.email || null) : null,
-        inbox_state: l.inbox_state || (l.reply_status === 'replied' ? 'resolved' : 'open'),
-        reply_status: l.reply_status || 'received',
-        ai_generated_reply: l.ai_generated_reply || null,
-        ai_model_used: l.ai_model_used || null,
-        created_at: l.created_at,
-      })),
-      ...directInbound.map((e) => ({
-        id: e.id,
-        source: 'inbound',
-        campaign_id: null,
-        campaign_name: 'Unipile Inbox',
-        team_id: e.team_id || null,
-        team_name: e.team_id ? (teamMap.get(e.team_id)?.name || null) : null,
-        team_reply_goal_minutes: e.team_id ? (teamMap.get(e.team_id)?.reply_goal_minutes ?? null) : null,
-        message_id: e.message_id || null,
-        account_id: e.account_id || null,
-        from_email: e.from_email || '',
-        from_name: e.from_name || '',
-        to_email: e.to_email || '',
-        subject: e.subject || 'No Subject',
-        snippet: e.snippet || '',
-        body: e.body || e.snippet || '',
-        tag: e.tag || null,
-        assigned_to: e.assigned_to || null,
-        assigned_to_name: e.assigned_to ? (memberMap.get(e.assigned_to)?.name || memberMap.get(e.assigned_to)?.email?.split('@')[0] || null) : null,
-        assigned_to_email: e.assigned_to ? (memberMap.get(e.assigned_to)?.email || null) : null,
-        inbox_state: e.inbox_state || (e.reply_status === 'replied' ? 'resolved' : 'open'),
-        reply_status: e.reply_status || 'received',
-        ai_generated_reply: e.reply_text || null,
-        ai_model_used: null,
-        created_at: e.created_at,
-      })),
+      ...campaignLogs.map((l) => {
+        const threadInfo = extractThreadInfo(l.raw_payload, l.subject, l.id);
+        const atts = extractAttachmentsFromPayload(l.raw_payload);
+        return {
+          id: l.id,
+          source: 'campaign',
+          campaign_id: l.campaign_id,
+          campaign_name: l.campaign_name,
+          team_id: l.team_id || null,
+          team_name: l.team_id ? (teamMap.get(l.team_id)?.name || null) : null,
+          team_reply_goal_minutes: l.team_id ? (teamMap.get(l.team_id)?.reply_goal_minutes ?? null) : null,
+          message_id: l.message_id || null,
+          thread_key: threadInfo.thread_key,
+          in_reply_to: threadInfo.in_reply_to,
+          attachments: atts,
+          attachments_count: atts.length,
+          account_id: l.account_id || null,
+          from_email: l.from_email || '',
+          from_name: l.from_name || '',
+          to_email: l.to_email || '',
+          subject: l.subject || 'No Subject',
+          snippet: l.snippet || '',
+          body: l.body || l.snippet || '',
+          tag: l.tag || null,
+          assigned_to: l.assigned_to || null,
+          assigned_to_name: l.assigned_to ? (memberMap.get(l.assigned_to)?.name || memberMap.get(l.assigned_to)?.email?.split('@')[0] || null) : null,
+          assigned_to_email: l.assigned_to ? (memberMap.get(l.assigned_to)?.email || null) : null,
+          inbox_state: l.inbox_state || (l.reply_status === 'replied' ? 'resolved' : 'open'),
+          reply_status: l.reply_status || 'received',
+          ai_generated_reply: l.ai_generated_reply || null,
+          ai_model_used: l.ai_model_used || null,
+          created_at: l.created_at,
+        };
+      }),
+      ...directInbound.map((e) => {
+        const threadInfo = extractThreadInfo(e.raw_payload, e.subject, e.id);
+        const atts = extractAttachmentsFromPayload(e.raw_payload);
+        return {
+          id: e.id,
+          source: 'inbound',
+          campaign_id: null,
+          campaign_name: 'Unipile Inbox',
+          team_id: e.team_id || null,
+          team_name: e.team_id ? (teamMap.get(e.team_id)?.name || null) : null,
+          team_reply_goal_minutes: e.team_id ? (teamMap.get(e.team_id)?.reply_goal_minutes ?? null) : null,
+          message_id: e.message_id || null,
+          thread_key: threadInfo.thread_key,
+          in_reply_to: threadInfo.in_reply_to,
+          attachments: atts,
+          attachments_count: atts.length,
+          account_id: e.account_id || null,
+          from_email: e.from_email || '',
+          from_name: e.from_name || '',
+          to_email: e.to_email || '',
+          subject: e.subject || 'No Subject',
+          snippet: e.snippet || '',
+          body: e.body || e.snippet || '',
+          tag: e.tag || null,
+          assigned_to: e.assigned_to || null,
+          assigned_to_name: e.assigned_to ? (memberMap.get(e.assigned_to)?.name || memberMap.get(e.assigned_to)?.email?.split('@')[0] || null) : null,
+          assigned_to_email: e.assigned_to ? (memberMap.get(e.assigned_to)?.email || null) : null,
+          inbox_state: e.inbox_state || (e.reply_status === 'replied' ? 'resolved' : 'open'),
+          reply_status: e.reply_status || 'received',
+          ai_generated_reply: e.reply_text || null,
+          ai_model_used: null,
+          created_at: e.created_at,
+        };
+      }),
     ];
 
     if (allowedTeamIds !== null) {
@@ -1164,6 +1273,7 @@ export const getCompanyEmailById = async (req, res, next) => {
         reply_status: campLog.log.reply_status || 'received',
         ai_generated_reply: campLog.log.ai_generated_reply || null,
         ai_model_used: campLog.log.ai_model_used || null,
+        attachments: extractAttachmentsFromPayload(campLog.log.raw_payload),
         created_at: campLog.log.created_at,
       };
       if (campLog.campUnipileKeyEnc) {
@@ -1209,6 +1319,7 @@ export const getCompanyEmailById = async (req, res, next) => {
           reply_status: inbound.reply_status || 'received',
           ai_generated_reply: inbound.reply_text || null,
           ai_model_used: null,
+          attachments: extractAttachmentsFromPayload(inbound.raw_payload),
           created_at: inbound.created_at,
         };
       }
@@ -1322,6 +1433,11 @@ export const getCompanyEmailById = async (req, res, next) => {
           mailRecord.body;
         mailRecord.body = fullText || mailRecord.body;
         if (data.subject) mailRecord.subject = data.subject;
+        const liveAtts = extractAttachmentsFromPayload(null, data);
+        if (liveAtts.length > 0) {
+          mailRecord.attachments = liveAtts;
+          mailRecord.attachments_count = liveAtts.length;
+        }
 
         // Cache full email in Upstash Redis for 1 hour (3600s)
         await setCachedJson(
@@ -1586,6 +1702,11 @@ export const addCompanyEmailNote = async (req, res, next) => {
       })
       .returning();
 
+    broadcastCompanyEvent(company.id, 'new_note', {
+      mailId,
+      note: created,
+    });
+
     return res.status(201).json({
       success: true,
       note: created,
@@ -1700,12 +1821,41 @@ export const assignCompanyEmail = async (req, res, next) => {
       }
     }
 
-    return res.status(200).json({
-      success: true,
+    const payloadOut = {
+      id: mailId,
       assigned_to: updatedRow.assigned_to || null,
       assigned_to_name: assigneeInfo.name,
       assigned_to_email: assigneeInfo.email,
       inbox_state: updatedRow.inbox_state || 'open',
+    };
+
+    broadcastCompanyEvent(company.id, 'email_updated', payloadOut);
+
+    const actionParts = [];
+    if (assigned_to !== undefined) {
+      actionParts.push(assigneeInfo.name ? `assigned to ${assigneeInfo.name}` : 'unassigned');
+    }
+    if (inbox_state !== undefined) {
+      actionParts.push(`status → ${payloadOut.inbox_state}`);
+    }
+
+    await logActivityAudit({
+      companyId: company.id,
+      userId: company.user_id,
+      category: 'team_action',
+      action: assigned_to !== undefined ? 'email_assigned' : 'status_changed',
+      status: 'success',
+      actorName: req.user.name || req.user.email,
+      actorEmail: req.user.email,
+      actorRole: req.companyRole,
+      targetId: mailId,
+      summary: `${req.user.name || req.user.email} updated email (${actionParts.join(', ')})`,
+      payload: payloadOut,
+    });
+
+    return res.status(200).json({
+      success: true,
+      ...payloadOut,
       message: 'Email updated.',
     });
   } catch (err) {
@@ -1945,9 +2095,35 @@ export const replyCompanyEmail = async (req, res, next) => {
     });
 
     if (!sendResult.ok) {
+      const errText = `Failed to send reply via Unipile (HTTP ${sendResult.status}): ${JSON.stringify(sendResult.errorData || {})}`;
+      await logActivityAudit({
+        companyId: company.id,
+        userId: company.user_id,
+        category: 'team_action',
+        action: 'reply_sent',
+        status: 'failed',
+        actorName: req.user.name || req.user.email,
+        actorEmail: req.user.email,
+        actorRole: req.companyRole,
+        targetId: mailId,
+        summary: `${req.user.name || req.user.email} failed to send reply to ${recipientEmail} ("${replySubject}")`,
+        payload: {
+          mailId,
+          source,
+          accountId: creds.accountId,
+          toEmail: recipientEmail,
+          toName: mail.from_name || recipientEmail,
+          cc: ccList,
+          subject: replySubject,
+          text: replyText,
+          replyToMessageId: mail.message_id || null,
+        },
+        errorMessage: errText,
+        retryable: true,
+      });
       return res.status(502).json({
         success: false,
-        error: `Failed to send reply via Unipile (HTTP ${sendResult.status}): ${JSON.stringify(sendResult.errorData || {})}`,
+        error: errText,
       });
     }
 
@@ -1973,6 +2149,36 @@ export const replyCompanyEmail = async (req, res, next) => {
     }
 
     await deleteCachedByPattern(`email:full:${company.id}:${mailId}:*`);
+
+    broadcastCompanyEvent(company.id, 'email_updated', {
+      id: mailId,
+      reply_status: 'replied',
+      inbox_state: 'resolved',
+      ai_generated_reply: replyText,
+      ai_model_used: null,
+    });
+
+    await logActivityAudit({
+      companyId: company.id,
+      userId: company.user_id,
+      category: 'team_action',
+      action: 'reply_sent',
+      status: 'success',
+      actorName: req.user.name || req.user.email,
+      actorEmail: req.user.email,
+      actorRole: req.companyRole,
+      targetId: mailId,
+      summary: `${req.user.name || req.user.email} sent reply to ${recipientEmail} ("${replySubject}")`,
+      payload: {
+        mailId,
+        source,
+        accountId: creds.accountId,
+        toEmail: recipientEmail,
+        cc: ccList,
+        subject: replySubject,
+        attachmentsCount: attachments.length,
+      },
+    });
 
     return res.status(200).json({
       success: true,
@@ -2173,6 +2379,599 @@ export const summarizeCompanyEmail = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/companies/:companyId/emails/:mailId/draft-reply
+ * Generates an AI reply suggestion (does NOT send) using the incoming email,
+ * internal team notes, and company Pinecone policy documents, with tone control.
+ */
+export const draftCompanyEmailReply = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const { tone = 'professional', currentDraft = '' } = req.body || {};
+    const db = getDb();
+    const company = req.company;
+
+    const VALID_TONES = {
+      professional: 'Professional, polished, clear, and business-appropriate.',
+      friendly: 'Warm, approachable, conversational, and helpful.',
+      concise: 'Brief, direct, and to the point (2–4 short sentences).',
+      apologetic: 'Empathetic, apologetic for any inconvenience, reassuring, and solution-oriented.',
+    };
+    const normalizedTone = String(tone || 'professional').toLowerCase().trim();
+    const toneInstruction = VALID_TONES[normalizedTone] || VALID_TONES.professional;
+
+    // 1. Locate mail in campaign_email_logs or inbound_emails
+    let mailRecord = null;
+    const [campLog] = await db
+      .select({ log: campaign_email_logs })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        and(
+          eq(campaign_email_logs.id, mailId),
+          or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id))
+        )
+      )
+      .limit(1);
+
+    if (campLog) {
+      mailRecord = {
+        id: campLog.log.id,
+        from_name: campLog.log.from_name,
+        from_email: campLog.log.from_email,
+        subject: campLog.log.subject,
+        body: campLog.log.body || campLog.log.snippet || '',
+      };
+    } else {
+      const [inbound] = await db
+        .select()
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.id, mailId),
+            or(
+              eq(inbound_emails.company_id, company.id),
+              and(isNull(inbound_emails.company_id), eq(inbound_emails.user_id, company.user_id))
+            )
+          )
+        )
+        .limit(1);
+
+      if (inbound) {
+        mailRecord = {
+          id: inbound.id,
+          from_name: inbound.from_name,
+          from_email: inbound.from_email,
+          subject: inbound.subject,
+          body: inbound.body || inbound.snippet || '',
+        };
+      }
+    }
+
+    if (!mailRecord) {
+      return res.status(404).json({ success: false, error: 'Email not found in this company.' });
+    }
+
+    // 2. Load internal team notes, owner's active AI model, and policy check in parallel
+    const [notes, activeModels, policies] = await Promise.all([
+      db
+        .select({
+          author_name: email_notes.author_name,
+          note_type: email_notes.note_type,
+          content: email_notes.content,
+        })
+        .from(email_notes)
+        .where(and(eq(email_notes.company_id, company.id), eq(email_notes.mail_id, mailRecord.id)))
+        .orderBy(asc(email_notes.created_at))
+        .limit(15),
+      db
+        .select()
+        .from(ai_models)
+        .where(and(eq(ai_models.user_id, company.user_id), eq(ai_models.is_active, true)))
+        .orderBy(desc(ai_models.created_at))
+        .limit(1),
+      db
+        .select({ id: company_policies.id })
+        .from(company_policies)
+        .where(eq(company_policies.company_id, company.id))
+        .limit(1),
+    ]);
+
+    const activeModel = activeModels[0] || null;
+    const apiKey = activeModel ? decryptKey(activeModel.api_key_encrypted) : process.env.GEMINI_API_KEY;
+    const provider = activeModel?.provider || 'gemini';
+    const modelName = activeModel?.model_name || 'gemini-2.5-flash';
+    const baseUrl = activeModel?.base_url || null;
+
+    if (!apiKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'No active AI Model API key found for this workspace. Add one in the AI Models tab.',
+      });
+    }
+
+    // 3. Query Pinecone policy documents if company has uploaded policies
+    let policyChunks = [];
+    try {
+      if (policies.length > 0) {
+        const queryText = `${mailRecord.subject || ''}\n${String(mailRecord.body || '').slice(0, 1200)}`.trim();
+        if (queryText) {
+          const embProvider = ['gemini', 'openai'].includes(String(provider).toLowerCase()) ? provider : 'gemini';
+          const embKey = ['gemini', 'openai'].includes(String(provider).toLowerCase())
+            ? apiKey
+            : process.env.GEMINI_API_KEY;
+          if (embKey) {
+            const [queryVector] = await generateEmbeddings([queryText], embKey, embProvider);
+            if (queryVector) {
+              policyChunks = await querySimilarPolicyChunks({
+                companyId: company.id,
+                queryVector,
+                topK: 4,
+              });
+            }
+          }
+        }
+      }
+    } catch (pineconeErr) {
+      console.warn('[DraftReply] Pinecone policy lookup skipped:', pineconeErr.message);
+    }
+
+    const senderLabel = mailRecord.from_name
+      ? `${mailRecord.from_name} <${mailRecord.from_email}>`
+      : mailRecord.from_email || 'Customer';
+
+    const notesContext =
+      notes.length > 0
+        ? notes.map((n) => `- ${n.author_name || 'Teammate'} (${n.note_type}): ${n.content}`).join('\n')
+        : 'None';
+
+    const policyContext =
+      policyChunks.length > 0
+        ? policyChunks.map((c, idx) => `[Policy ${idx + 1}: ${c.title || 'Company Policy'}]\n${c.text}`).join('\n\n')
+        : 'No matching policy excerpts found.';
+
+    const signerName = req.user?.name || company.name || 'Support Team';
+
+    const systemPrompt = [
+      `You are an AI email assistant for "${company.name}".`,
+      `Write a ready-to-send reply body ONLY (no "Subject:" line, no markdown code blocks).`,
+      `Required tone (${normalizedTone}): ${toneInstruction}`,
+      `Use any relevant facts from the company's policy documents and internal team notes (never expose internal team notes verbatim to the customer—only use them to inform your answer).`,
+      `Sign off politely as ${signerName}${company.name ? ` (${company.name})` : ''}.`,
+    ].join(' ');
+
+    const prompt = [
+      `INCOMING EMAIL:`,
+      `From: ${senderLabel}`,
+      `Subject: ${mailRecord.subject || 'No Subject'}`,
+      `Body:\n${String(mailRecord.body || '').slice(0, 3500)}`,
+      `\nINTERNAL TEAM NOTES (for guidance only):`,
+      notesContext,
+      `\nRELEVANT COMPANY POLICY EXCERPTS (Pinecone):`,
+      policyContext,
+      currentDraft && String(currentDraft).trim()
+        ? `\nCURRENT DRAFT TO REWRITE IN "${normalizedTone.toUpperCase()}" TONE:\n${String(currentDraft).trim().slice(0, 5000)}`
+        : `\nGenerate a helpful, accurate reply suggestion in a ${normalizedTone} tone:`,
+    ].join('\n');
+
+    const aiResult = await executeAiModelInference({
+      provider,
+      model: modelName,
+      apiKey,
+      baseUrl,
+      temperature: 0.5,
+      systemPrompt,
+      prompt,
+    });
+
+    const uniquePolicySources = Array.from(new Set(policyChunks.map((c) => c.title).filter(Boolean)));
+
+    return res.status(200).json({
+      success: true,
+      draft: aiResult.text?.trim() || '',
+      tone: normalizedTone,
+      modelUsed: `${provider}/${modelName}`,
+      policySources: uniquePolicySources,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/companies/:companyId/events
+ * Server-Sent Events (SSE) stream for live emails, assignments, status changes, notes, and agent presence.
+ */
+export const streamCompanyInboxEvents = async (req, res) => {
+  registerSseClient(req.company.id, req, res, req.user);
+};
+
+/**
+ * POST /api/companies/:companyId/emails/:mailId/presence
+ * Updates live viewing/replying presence for agent collision detection.
+ */
+export const updateCompanyEmailPresence = async (req, res, next) => {
+  try {
+    const { mailId } = req.params;
+    const { action = 'viewing' } = req.body || {};
+    const viewers = setMailPresence(req.company.id, mailId, req.user, action);
+    return res.status(200).json({
+      success: true,
+      mailId,
+      viewers,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/companies/:companyId/emails/:mailId/attachments/:attachmentId
+ * Streams or downloads an incoming email attachment (from inline raw_payload or live Unipile API).
+ */
+export const downloadCompanyEmailAttachment = async (req, res, next) => {
+  try {
+    const { mailId, attachmentId } = req.params;
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
+    const db = getDb();
+    const company = req.company;
+
+    let rawPayload = null;
+    let messageId = null;
+    let accountId = null;
+    let unipileCreds = null;
+
+    const [campLog] = await db
+      .select({
+        log: campaign_email_logs,
+        campAccountId: email_campaigns.unipile_account_id,
+        campDsn: email_campaigns.unipile_dsn,
+        campKeyEnc: email_campaigns.unipile_api_key_encrypted,
+      })
+      .from(campaign_email_logs)
+      .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+      .where(
+        and(
+          eq(campaign_email_logs.id, mailId),
+          or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id))
+        )
+      )
+      .limit(1);
+
+    if (campLog) {
+      rawPayload = campLog.log.raw_payload;
+      messageId = campLog.log.message_id;
+      accountId = campLog.log.account_id || campLog.campAccountId;
+      if (campLog.campKeyEnc) {
+        unipileCreds = {
+          dsn: campLog.campDsn || 'https://api.unipile.com',
+          apiKey: decryptKey(campLog.campKeyEnc),
+        };
+      }
+    } else {
+      const [inbound] = await db
+        .select()
+        .from(inbound_emails)
+        .where(
+          and(
+            eq(inbound_emails.id, mailId),
+            or(
+              eq(inbound_emails.company_id, company.id),
+              and(isNull(inbound_emails.company_id), eq(inbound_emails.user_id, company.user_id))
+            )
+          )
+        )
+        .limit(1);
+
+      if (inbound) {
+        rawPayload = inbound.raw_payload;
+        messageId = inbound.message_id;
+        accountId = inbound.account_id;
+      }
+    }
+
+    if (!messageId && !rawPayload) {
+      return res.status(404).json({ success: false, error: 'Email not found.' });
+    }
+
+    // 1. Check if attachment has inline base64 data inside raw_payload
+    const emailObj =
+      rawPayload?.payload?.email ||
+      rawPayload?.payload?.message ||
+      rawPayload?.email ||
+      rawPayload?.message ||
+      rawPayload?.data ||
+      rawPayload ||
+      {};
+    const rawAtts = Array.isArray(emailObj?.attachments)
+      ? emailObj.attachments
+      : Array.isArray(rawPayload?.attachments)
+      ? rawPayload.attachments
+      : [];
+
+    const matchedAtt = rawAtts.find(
+      (a, idx) => String(a?.id || a?.attachment_id || a?.part_id || idx) === String(attachmentId)
+    );
+    const filename = String(matchedAtt?.name || matchedAtt?.filename || matchedAtt?.file_name || `attachment-${attachmentId}`);
+    const fallbackMime = String(matchedAtt?.content_type || matchedAtt?.mime_type || 'application/octet-stream');
+
+    const inlineBase64 = matchedAtt?.data || matchedAtt?.content || matchedAtt?.base64;
+    if (inlineBase64 && typeof inlineBase64 === 'string') {
+      const buf = Buffer.from(inlineBase64, 'base64');
+      res.setHeader('Content-Type', fallbackMime);
+      res.setHeader(
+        'Content-Disposition',
+        `${isDownload ? 'attachment' : 'inline'}; filename="${filename.replace(/"/g, '')}"`
+      );
+      return res.status(200).send(buf);
+    }
+
+    // 2. Otherwise resolve Unipile credentials & fetch attachment live from Unipile
+    if (!unipileCreds && accountId) {
+      const [ce] = await db
+        .select()
+        .from(connected_emails)
+        .where(and(eq(connected_emails.company_id, company.id), eq(connected_emails.unipile_account_id, accountId)))
+        .limit(1);
+      if (ce?.unipile_api_key_encrypted) {
+        unipileCreds = {
+          dsn: ce.unipile_dsn || 'https://api.unipile.com',
+          apiKey: decryptKey(ce.unipile_api_key_encrypted),
+        };
+      }
+    }
+    if (!unipileCreds) {
+      const [ua] = await db
+        .select()
+        .from(unipile_accounts)
+        .where(eq(unipile_accounts.company_id, company.id))
+        .limit(1);
+      if (ua?.api_key_encrypted) {
+        unipileCreds = {
+          dsn: ua.unipile_dsn || 'https://api.unipile.com',
+          apiKey: decryptKey(ua.api_key_encrypted),
+        };
+      }
+    }
+
+    if (!unipileCreds?.apiKey || !messageId) {
+      return res.status(404).json({ success: false, error: 'Attachment binary is not available.' });
+    }
+
+    const fetched = await fetchUnipileAttachment({
+      dsn: unipileCreds.dsn,
+      apiKey: unipileCreds.apiKey,
+      accountId,
+      messageId,
+      attachmentId,
+    });
+
+    if (!fetched.ok) {
+      return res.status(404).json({ success: false, error: fetched.error || 'Attachment not found on Unipile.' });
+    }
+
+    res.setHeader('Content-Type', fetched.contentType || fallbackMime);
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${filename.replace(/"/g, '')}"`
+    );
+    return res.status(200).send(fetched.buffer);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/companies/:companyId/analytics
+ * Team & SLA Analytics Dashboard data (Avg First-Response Time, SLA Compliance vs Breach per Team,
+ * Resolution Volume per Team Member, AI vs Human Ratio, and Busiest Hours).
+ */
+export const getCompanyAnalytics = async (req, res, next) => {
+  try {
+    const db = getDb();
+    const company = req.company;
+
+    const [teamRows, memberRows, campLogRows, inboundRows] = await Promise.all([
+      db.select().from(teams).where(eq(teams.company_id, company.id)),
+      db
+        .select({
+          id: company_users.id,
+          name: company_users.name,
+          email: company_users.email,
+          role: company_users.role,
+        })
+        .from(company_users)
+        .where(eq(company_users.company_id, company.id)),
+      db
+        .select({
+          id: campaign_email_logs.id,
+          team_id: email_campaigns.team_id,
+          assigned_to: campaign_email_logs.assigned_to,
+          inbox_state: campaign_email_logs.inbox_state,
+          reply_status: campaign_email_logs.reply_status,
+          ai_model_used: campaign_email_logs.ai_model_used,
+          created_at: campaign_email_logs.created_at,
+        })
+        .from(campaign_email_logs)
+        .innerJoin(email_campaigns, eq(campaign_email_logs.campaign_id, email_campaigns.id))
+        .where(or(eq(email_campaigns.company_id, company.id), eq(email_campaigns.user_id, company.user_id)))
+        .limit(500),
+      db
+        .select({
+          id: inbound_emails.id,
+          team_id: inbound_emails.team_id,
+          assigned_to: inbound_emails.assigned_to,
+          inbox_state: inbound_emails.inbox_state,
+          reply_status: inbound_emails.reply_status,
+          reply_text: inbound_emails.reply_text,
+          created_at: inbound_emails.created_at,
+        })
+        .from(inbound_emails)
+        .where(
+          or(
+            eq(inbound_emails.company_id, company.id),
+            and(isNull(inbound_emails.company_id), eq(inbound_emails.user_id, company.user_id))
+          )
+        )
+        .limit(500),
+    ]);
+
+    const allMails = [
+      ...campLogRows.map((l) => ({
+        id: l.id,
+        source: 'campaign',
+        team_id: l.team_id || null,
+        assigned_to: l.assigned_to || null,
+        isResolved: l.inbox_state === 'resolved' || l.reply_status === 'replied',
+        isAiHandled: Boolean(l.ai_model_used) && l.reply_status === 'replied',
+        isHumanHandled: !l.ai_model_used && (l.inbox_state === 'resolved' || l.reply_status === 'replied'),
+        created_at: new Date(l.created_at),
+      })),
+      ...inboundRows.map((e) => ({
+        id: e.id,
+        source: 'inbound',
+        team_id: e.team_id || null,
+        assigned_to: e.assigned_to || null,
+        isResolved: e.inbox_state === 'resolved' || e.reply_status === 'replied',
+        isAiHandled: false,
+        isHumanHandled: e.inbox_state === 'resolved' || e.reply_status === 'replied',
+        created_at: new Date(e.created_at),
+      })),
+    ];
+
+    const nowMs = Date.now();
+    const teamGoalMap = new Map(teamRows.map((t) => [t.id, Number(t.reply_goal_minutes) || 240]));
+
+    // 1. SLA Compliance vs Breach per Team
+    const teamStatsMap = new Map();
+    for (const t of teamRows) {
+      teamStatsMap.set(t.id, {
+        teamId: t.id,
+        teamName: t.name,
+        goalMinutes: Number(t.reply_goal_minutes) || 240,
+        total: 0,
+        compliant: 0,
+        atRisk: 0,
+        breached: 0,
+      });
+    }
+
+    let totalCompliant = 0;
+    let totalBreached = 0;
+    const responseMinutesSamples = [];
+
+    for (const m of allMails) {
+      const goalMins = m.team_id ? (teamGoalMap.get(m.team_id) || 240) : 240;
+      const ageMins = Math.max(1, Math.round((nowMs - m.created_at.getTime()) / 60000));
+
+      let bucket = 'compliant';
+      if (m.isResolved) {
+        bucket = 'compliant';
+        totalCompliant++;
+        // Estimate response time bounded by goal for resolved items if exact reply_at is unavailable
+        responseMinutesSamples.push(Math.min(ageMins, goalMins));
+      } else if (ageMins > goalMins) {
+        bucket = 'breached';
+        totalBreached++;
+      } else if (ageMins >= goalMins * 0.75) {
+        bucket = 'atRisk';
+        totalCompliant++;
+      } else {
+        bucket = 'compliant';
+        totalCompliant++;
+      }
+
+      if (m.team_id && teamStatsMap.has(m.team_id)) {
+        const entry = teamStatsMap.get(m.team_id);
+        entry.total++;
+        entry[bucket]++;
+      }
+    }
+
+    const teamSla = Array.from(teamStatsMap.values()).map((t) => ({
+      ...t,
+      complianceRate: t.total > 0 ? Math.round(((t.compliant + t.atRisk) / t.total) * 100) : 100,
+    }));
+
+    // 2. Resolution Volume per Team Member
+    const memberStatsMap = new Map();
+    for (const mem of memberRows) {
+      memberStatsMap.set(mem.id, {
+        memberId: mem.id,
+        name: mem.name || mem.email.split('@')[0],
+        email: mem.email,
+        role: mem.role,
+        assignedTotal: 0,
+        resolvedCount: 0,
+        openCount: 0,
+      });
+    }
+
+    for (const m of allMails) {
+      if (m.assigned_to && memberStatsMap.has(m.assigned_to)) {
+        const entry = memberStatsMap.get(m.assigned_to);
+        entry.assignedTotal++;
+        if (m.isResolved) entry.resolvedCount++;
+        else entry.openCount++;
+      }
+    }
+
+    const memberResolution = Array.from(memberStatsMap.values())
+      .map((m) => ({
+        ...m,
+        resolutionRate: m.assignedTotal > 0 ? Math.round((m.resolvedCount / m.assignedTotal) * 100) : 0,
+      }))
+      .sort((a, b) => b.resolvedCount - a.resolvedCount || b.assignedTotal - a.assignedTotal);
+
+    // 3. AI-Handled vs Human-Handled Ratio
+    const aiHandledCount = allMails.filter((m) => m.isAiHandled).length;
+    const humanHandledCount = allMails.filter((m) => m.isHumanHandled).length;
+    const resolvedCount = allMails.filter((m) => m.isResolved).length;
+    const openCount = allMails.length - resolvedCount;
+
+    // 4. Busiest Hours (0 - 23)
+    const hourCounts = Array.from({ length: 24 }, (_, h) => ({
+      hour: h,
+      label: `${String(h).padStart(2, '0')}:00`,
+      count: 0,
+    }));
+    for (const m of allMails) {
+      if (!Number.isNaN(m.created_at.getTime())) {
+        hourCounts[m.created_at.getHours()].count++;
+      }
+    }
+
+    const avgFirstResponseMinutes =
+      responseMinutesSamples.length > 0
+        ? Math.round(responseMinutesSamples.reduce((a, b) => a + b, 0) / responseMinutesSamples.length)
+        : 0;
+
+    const overallSlaComplianceRate =
+      allMails.length > 0 ? Math.round((totalCompliant / (totalCompliant + totalBreached || 1)) * 100) : 100;
+
+    return res.status(200).json({
+      success: true,
+      analytics: {
+        summary: {
+          totalEmails: allMails.length,
+          resolvedCount,
+          openCount,
+          avgFirstResponseMinutes,
+          overallSlaComplianceRate,
+          aiHandledCount,
+          humanHandledCount,
+          totalBreached,
+        },
+        teamSla,
+        memberResolution,
+        busiestHours: hourCounts,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export default {
   getCompanyMembers,
   addCompanyMember,
@@ -2195,4 +2994,5 @@ export default {
   replyCompanyEmail,
   toggleCompanyEmailReadStatus,
   summarizeCompanyEmail,
+  draftCompanyEmailReply,
 };

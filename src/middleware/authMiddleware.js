@@ -10,14 +10,15 @@ import { eq } from 'drizzle-orm';
 export const verifyToken = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const queryToken = req.query?.token ? String(req.query.token) : null;
+    if ((!authHeader || !authHeader.startsWith('Bearer ')) && !queryToken) {
       return res.status(401).json({
         success: false,
         error: 'Access denied. Bearer token missing.',
       });
     }
 
-    const token = authHeader.split(' ')[1];
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : queryToken;
     const secret = process.env.JWT_SECRET || 'supersecret_jwt_key_ai_automation_sas_2026';
 
     let decoded;

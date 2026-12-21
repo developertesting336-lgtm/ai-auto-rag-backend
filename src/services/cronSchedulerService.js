@@ -174,10 +174,17 @@ async function buildCompanyDataSnapshot(db, company, dataScope = 'all') {
 
     const openCount = recentInbound.filter((e) => (e.inbox_state || 'open') === 'open').length;
     const resolvedCount = recentInbound.filter((e) => e.inbox_state === 'resolved' || e.reply_status === 'replied').length;
+    const hourBuckets = new Array(24).fill(0);
+    recentInbound.forEach((e) => {
+      if (e.created_at) hourBuckets[new Date(e.created_at).getHours()]++;
+    });
+    const peakHour = hourBuckets.indexOf(Math.max(...hourBuckets));
     lines.push(
-      `\n[Team Inbox Snapshot - Last ${recentInbound.length} Inbound Emails]`,
+      `\n[Team Inbox & SLA KPI Snapshot - Last ${recentInbound.length} Inbound Emails]`,
       `- Open/Needs Attention: ${openCount}`,
-      `- Resolved/Replied: ${resolvedCount}`
+      `- Resolved/Replied: ${resolvedCount}`,
+      `- Resolution Rate: ${recentInbound.length > 0 ? Math.round((resolvedCount / recentInbound.length) * 100) : 100}%`,
+      `- Peak Hour (UTC): ${String(peakHour).padStart(2, '0')}:00 (${hourBuckets[peakHour]} emails)`
     );
     if (recentInbound.length > 0) {
       lines.push('Recent Subjects:');

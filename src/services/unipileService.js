@@ -87,6 +87,44 @@ export async function fetchUnipileEmailById({ dsn, apiKey, accountId, messageId 
   return { ok: false, error: lastError };
 }
 
+export async function fetchUnipileAttachment({ dsn, apiKey, accountId, messageId, attachmentId }) {
+  const baseUrl = normalizeUnipileBaseUrl(dsn);
+  const encMsg = encodeURIComponent(messageId);
+  const encAtt = encodeURIComponent(attachmentId);
+  const endpoints = [
+    ...(accountId ? [`${baseUrl}/v2/${encodeURIComponent(accountId)}/emails/${encMsg}/attachments/${encAtt}`] : []),
+    `${baseUrl}/v2/emails/${encMsg}/attachments/${encAtt}`,
+    `${baseUrl}/api/v1/emails/${encMsg}/attachments/${encAtt}`,
+    `${baseUrl}/api/v1/attachments/${encAtt}`,
+  ];
+
+  let lastError = null;
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          headers: {
+            'X-API-KEY': apiKey,
+          },
+        },
+        15000
+      );
+      if (res.ok) {
+        const arrayBuf = await res.arrayBuffer();
+        return {
+          ok: true,
+          buffer: Buffer.from(arrayBuf),
+          contentType: res.headers.get('content-type') || 'application/octet-stream',
+        };
+      }
+    } catch (err) {
+      lastError = err.message;
+    }
+  }
+  return { ok: false, error: lastError || 'Attachment not found on Unipile' };
+}
+
 export async function sendUnipileEmail({
   dsn,
   apiKey,

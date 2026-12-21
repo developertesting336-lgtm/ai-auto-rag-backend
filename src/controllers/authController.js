@@ -378,16 +378,22 @@ export const changePassword = async (req, res, next) => {
       return res.status(400).json({ success: false, error: 'New password must be at least 6 characters long.' });
     }
 
-    const [user] = await db
-      .select({ password_hash: users.password_hash })
-      .from(users)
-      .where(eq(users.id, req.user.id));
+    const isCompanyUser = req.user.accountType === 'company_user';
+    const [account] = isCompanyUser
+      ? await db
+          .select({ password_hash: company_users.password_hash })
+          .from(company_users)
+          .where(eq(company_users.id, req.user.id))
+      : await db
+          .select({ password_hash: users.password_hash })
+          .from(users)
+          .where(eq(users.id, req.user.id));
 
-    if (!user || !user.password_hash) {
+    if (!account || !account.password_hash) {
       return res.status(400).json({ success: false, error: 'User password not found.' });
     }
 
-    const isMatch = await bcrypt.compare(currentPassword, user.password_hash);
+    const isMatch = await bcrypt.compare(currentPassword, account.password_hash);
     if (!isMatch) {
       return res.status(401).json({ success: false, error: 'Current password does not match.' });
     }
@@ -395,10 +401,17 @@ export const changePassword = async (req, res, next) => {
     const salt = await bcrypt.genSalt(10);
     const newHash = await bcrypt.hash(newPassword, salt);
 
-    await db
-      .update(users)
-      .set({ password_hash: newHash, updated_at: new Date() })
-      .where(eq(users.id, req.user.id));
+    if (isCompanyUser) {
+      await db
+        .update(company_users)
+        .set({ password_hash: newHash, updated_at: new Date() })
+        .where(eq(company_users.id, req.user.id));
+    } else {
+      await db
+        .update(users)
+        .set({ password_hash: newHash, updated_at: new Date() })
+        .where(eq(users.id, req.user.id));
+    }
 
     // Revoke all existing sessions on password change, then issue a fresh session for current device
     await revokeAllUserSessions(db, req.user.id);

@@ -11,6 +11,7 @@ import { classifyEmailTagWithOwnerAi } from '../services/emailTaggingService.js'
 import { sendUnipileEmail } from '../services/unipileService.js';
 import { getUserSubscriptionStatus } from '../middleware/subscriptionMiddleware.js';
 import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
+import { logActivityAudit } from '../services/auditLogService.js';
 
 function generateCampaignWebhookToken() {
   return `cmp_${crypto.randomBytes(16).toString('hex')}`;
@@ -666,6 +667,32 @@ Based on the campaign instructions, formulate an email reply:`;
         await deleteCachedKeys(keysToDelete);
       }
     }
+
+    await logActivityAudit({
+      companyId: campaign.company_id || null,
+      userId: campaign.user_id,
+      category: 'webhook',
+      action: 'campaign_webhook',
+      status: 'success',
+      actorName: fromName || fromEmail || 'Unipile',
+      actorEmail: fromEmail || null,
+      targetId: token || campaign.webhook_token,
+      summary: `Campaign webhook "${campaign.name}" received email from ${fromEmail || 'Unknown'} — "${subject}"`,
+      payload: { _webhookToken: token || campaign.webhook_token, body: payload },
+    });
+
+    await logActivityAudit({
+      companyId: campaign.company_id || null,
+      userId: campaign.user_id,
+      category: 'ai_execution',
+      action: 'ai_campaign_reply',
+      status: replyStatus === 'failed' ? 'failed' : 'success',
+      targetId: token || campaign.webhook_token,
+      summary: `AI Campaign "${campaign.name}" (${provider}/${modelName}) reply status: ${replyStatus}`,
+      payload: { _webhookToken: token || campaign.webhook_token, body: payload, aiGeneratedReply, model: `${provider}/${modelName}` },
+      errorMessage,
+      retryable: replyStatus === 'failed',
+    });
 
     return res.status(200).json({
       success: true,
