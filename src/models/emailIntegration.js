@@ -49,6 +49,8 @@ export const inbound_emails = pgTable(
     team_id: uuid('team_id').references(() => teams.id, { onDelete: 'set null' }),
     account_id: varchar('account_id', { length: 255 }),
     message_id: varchar('message_id', { length: 255 }),
+    channel: varchar('channel', { length: 30 }).default('email').notNull(), // 'email' | 'whatsapp' | 'linkedin'
+    external_chat_id: varchar('external_chat_id', { length: 255 }),
     from_email: varchar('from_email', { length: 255 }),
     from_name: varchar('from_name', { length: 255 }),
     to_email: varchar('to_email', { length: 255 }),

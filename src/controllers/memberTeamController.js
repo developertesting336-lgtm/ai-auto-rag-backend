@@ -1,6 +1,8 @@
 import bcrypt from 'bcryptjs';
 import { getDb } from '../db/drizzle.js';
 import { company_users, teams, team_members } from '../models/team.js';
+import { custom_roles } from '../models/customRole.js';
+import { ensureCustomRolesTable } from './customRoleController.js';
 import { users } from '../models/user.js';
 import { refresh_tokens } from '../models/refreshToken.js';
 import { email_campaigns, campaign_email_logs } from '../models/campaign.js';
@@ -117,6 +119,7 @@ const safeMemberSelect = {
   name: company_users.name,
   email: company_users.email,
   role: company_users.role,
+  custom_role_id: company_users.custom_role_id,
   status: company_users.status,
   created_at: company_users.created_at,
   updated_at: company_users.updated_at,
@@ -183,13 +186,25 @@ export const getCompanyMembers = async (req, res, next) => {
       });
     }
 
+    await ensureCustomRolesTable(db);
     await ensureOwnerInCompanyUsers(db, company);
 
-    const members = await db
-      .select(safeMemberSelect)
-      .from(company_users)
-      .where(eq(company_users.company_id, company.id))
-      .orderBy(desc(company_users.created_at));
+    const [members, customRoleRows] = await Promise.all([
+      db
+        .select(safeMemberSelect)
+        .from(company_users)
+        .where(eq(company_users.company_id, company.id))
+        .orderBy(desc(company_users.created_at)),
+      db
+        .select({
+          id: custom_roles.id,
+          name: custom_roles.name,
+          color: custom_roles.color,
+        })
+        .from(custom_roles)
+        .where(eq(custom_roles.company_id, company.id)),
+    ]);
+    const customRoleMap = new Map(customRoleRows.map((r) => [r.id, r]));
 
     const memberIds = members.map((m) => m.id);
     const teamsByMember = new Map();
@@ -219,10 +234,15 @@ export const getCompanyMembers = async (req, res, next) => {
       }
     }
 
-    const enriched = members.map((m) => ({
-      ...m,
-      teams: teamsByMember.get(m.id) || [],
-    }));
+    const enriched = members.map((m) => {
+      const cr = m.custom_role_id ? customRoleMap.get(m.custom_role_id) : null;
+      return {
+        ...m,
+        custom_role_name: cr?.name || null,
+        custom_role_color: cr?.color || null,
+        teams: teamsByMember.get(m.id) || [],
+      };
+    });
 
     await setCachedJson(cacheKey, { members: enriched }, 3600);
 
@@ -243,8 +263,9 @@ export const getCompanyMembers = async (req, res, next) => {
  */
 export const addCompanyMember = async (req, res, next) => {
   try {
-    const { name = '', email, password, role = 'employee' } = req.body;
+    const { name = '', email, password, role = 'employee', custom_role_id = null } = req.body;
     const db = getDb();
+    await ensureCustomRolesTable(db);
     const company = req.company;
 
     if (!email || typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
@@ -299,6 +320,20 @@ export const addCompanyMember = async (req, res, next) => {
         ? name.trim()
         : normalizedEmail.split('@')[0];
 
+    let resolvedCustomRoleId = null;
+    let resolvedCustomRole = null;
+    if (custom_role_id) {
+      const [cr] = await db
+        .select({ id: custom_roles.id, name: custom_roles.name, color: custom_roles.color })
+        .from(custom_roles)
+        .where(and(eq(custom_roles.id, custom_role_id), eq(custom_roles.company_id, company.id)))
+        .limit(1);
+      if (cr) {
+        resolvedCustomRoleId = cr.id;
+        resolvedCustomRole = cr;
+      }
+    }
+
     const [created] = await db
       .insert(company_users)
       .values({
@@ -308,6 +343,7 @@ export const addCompanyMember = async (req, res, next) => {
         email: normalizedEmail,
         password_hash,
         role: normalizedRole,
+        custom_role_id: resolvedCustomRoleId,
         status: 'active',
       })
       .returning(safeMemberSelect);
@@ -316,8 +352,13 @@ export const addCompanyMember = async (req, res, next) => {
 
     return res.status(201).json({
       success: true,
-      message: `Member ${created.email} added as ${created.role}.`,
-      member: { ...created, teams: [] },
+      message: `Member ${created.email} added as ${resolvedCustomRole?.name || created.role}.`,
+      member: {
+        ...created,
+        custom_role_name: resolvedCustomRole?.name || null,
+        custom_role_color: resolvedCustomRole?.color || null,
+        teams: [],
+      },
     });
   } catch (err) {
     next(err);
@@ -331,8 +372,9 @@ export const addCompanyMember = async (req, res, next) => {
 export const updateCompanyMember = async (req, res, next) => {
   try {
     const { memberId } = req.params;
-    const { role, status, name, email, password } = req.body;
+    const { role, status, name, email, password, custom_role_id } = req.body;
     const db = getDb();
+    await ensureCustomRolesTable(db);
     const company = req.company;
 
     const [target] = await db
@@ -411,6 +453,22 @@ export const updateCompanyMember = async (req, res, next) => {
         });
       }
       updates.email = normalizedEmail;
+    }
+
+    if (custom_role_id !== undefined) {
+      if (!custom_role_id) {
+        updates.custom_role_id = null;
+      } else {
+        const [cr] = await db
+          .select({ id: custom_roles.id })
+          .from(custom_roles)
+          .where(and(eq(custom_roles.id, custom_role_id), eq(custom_roles.company_id, company.id)))
+          .limit(1);
+        if (!cr) {
+          return res.status(400).json({ success: false, error: 'Selected custom role not found.' });
+        }
+        updates.custom_role_id = cr.id;
+      }
     }
 
     if (password !== undefined && typeof password === 'string' && password.length > 0) {
@@ -1051,6 +1109,8 @@ export const getCompanyEmails = async (req, res, next) => {
         company_id: inbound_emails.company_id,
         team_id: inbound_emails.team_id,
         message_id: inbound_emails.message_id,
+        channel: inbound_emails.channel,
+        external_chat_id: inbound_emails.external_chat_id,
         account_id: inbound_emails.account_id,
         from_email: inbound_emails.from_email,
         from_name: inbound_emails.from_name,
@@ -1089,6 +1149,8 @@ export const getCompanyEmails = async (req, res, next) => {
           team_name: l.team_id ? (teamMap.get(l.team_id)?.name || null) : null,
           team_reply_goal_minutes: l.team_id ? (teamMap.get(l.team_id)?.reply_goal_minutes ?? null) : null,
           message_id: l.message_id || null,
+          channel: 'email',
+          external_chat_id: null,
           thread_key: threadInfo.thread_key,
           in_reply_to: threadInfo.in_reply_to,
           attachments: atts,
@@ -1123,6 +1185,8 @@ export const getCompanyEmails = async (req, res, next) => {
           team_name: e.team_id ? (teamMap.get(e.team_id)?.name || null) : null,
           team_reply_goal_minutes: e.team_id ? (teamMap.get(e.team_id)?.reply_goal_minutes ?? null) : null,
           message_id: e.message_id || null,
+          channel: e.channel || 'email',
+          external_chat_id: e.external_chat_id || null,
           thread_key: threadInfo.thread_key,
           in_reply_to: threadInfo.in_reply_to,
           attachments: atts,
@@ -1147,11 +1211,51 @@ export const getCompanyEmails = async (req, res, next) => {
       }),
     ];
 
+    // Lookup multi-team routing rules from connected_emails so emails appear in ALL assigned teams without duplicating rows
+    const companyConnEmails = await db
+      .select({
+        unipile_account_id: connected_emails.unipile_account_id,
+        team_id: connected_emails.team_id,
+        team_ids: connected_emails.team_ids,
+      })
+      .from(connected_emails)
+      .where(eq(connected_emails.company_id, company.id));
+    const accountTeamIdsMap = new Map();
+    for (const ce of companyConnEmails) {
+      if (!ce.unipile_account_id) continue;
+      const list = Array.isArray(ce.team_ids) && ce.team_ids.length > 0
+        ? ce.team_ids
+        : ce.team_id
+        ? [ce.team_id]
+        : [];
+      if (list.length > 0) accountTeamIdsMap.set(ce.unipile_account_id, list);
+    }
+
+    unified = unified.map((m) => {
+      const merged = new Set();
+      if (m.team_id) merged.add(m.team_id);
+      if (m.account_id && accountTeamIdsMap.has(m.account_id)) {
+        for (const tid of accountTeamIdsMap.get(m.account_id)) merged.add(tid);
+      }
+      const teamIdsArr = [...merged];
+      return {
+        ...m,
+        team_ids: teamIdsArr,
+        team_names: teamIdsArr.map((id) => teamMap.get(id)?.name).filter(Boolean),
+      };
+    });
+
     if (allowedTeamIds !== null) {
-      unified = unified.filter((m) => !m.team_id || allowedTeamIds.has(m.team_id));
+      unified = unified.filter(
+        (m) =>
+          (m.team_ids.length === 0) ||
+          m.team_ids.some((tid) => allowedTeamIds.has(tid))
+      );
     }
     if (requestedTeamId && requestedTeamId !== 'all') {
-      unified = unified.filter((m) => m.team_id === requestedTeamId);
+      unified = unified.filter(
+        (m) => m.team_id === requestedTeamId || m.team_ids.includes(requestedTeamId)
+      );
     }
 
     // Never display empty ghost rows ("Unknown Sender / No Subject / No email body")

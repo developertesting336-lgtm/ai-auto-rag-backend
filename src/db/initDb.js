@@ -418,6 +418,8 @@ export const initDb = async () => {
     await query(`ALTER TABLE email_campaigns ADD COLUMN IF NOT EXISTS connected_email_address VARCHAR(255);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS company_id UUID REFERENCES companies(id) ON DELETE CASCADE;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS channel VARCHAR(30) NOT NULL DEFAULT 'email';`);
+    await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS external_chat_id VARCHAR(255);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS tag VARCHAR(100);`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS assigned_to UUID;`);
     await query(`ALTER TABLE inbound_emails ADD COLUMN IF NOT EXISTS inbox_state VARCHAR(30) DEFAULT 'open';`);
@@ -489,6 +491,7 @@ export const initDb = async () => {
     await query(`ALTER TABLE unipile_accounts ALTER COLUMN unipile_account_id DROP NOT NULL;`);
     await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS unipile_account_ref_id UUID REFERENCES unipile_accounts(id) ON DELETE SET NULL;`);
     await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id) ON DELETE SET NULL;`);
+    await query(`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS team_ids JSONB NOT NULL DEFAULT '[]'::jsonb;`);
 
     // 16. Refresh Tokens Table (3-Day Revocable Refresh Tokens with Rotation & Family Tracking)
     await query(`
@@ -645,6 +648,48 @@ export const initDb = async () => {
     `);
     await query(`CREATE INDEX IF NOT EXISTS idx_reply_templates_company_id ON reply_templates(company_id);`);
     await query(`CREATE INDEX IF NOT EXISTS idx_reply_templates_is_macro ON reply_templates(is_macro);`);
+
+    // 21. Visual If-Then Workflow Automation Rules
+    await query(`
+      CREATE TABLE IF NOT EXISTS workflow_rules (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        created_by UUID,
+        name VARCHAR(160) NOT NULL,
+        description TEXT,
+        trigger_type VARCHAR(40) NOT NULL DEFAULT 'email_received',
+        match_mode VARCHAR(10) NOT NULL DEFAULT 'all',
+        conditions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        actions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        priority INTEGER NOT NULL DEFAULT 100,
+        executions_count INTEGER NOT NULL DEFAULT 0,
+        last_triggered_at TIMESTAMP WITH TIME ZONE,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_workflow_rules_company_id ON workflow_rules(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_workflow_rules_trigger ON workflow_rules(trigger_type, is_active);`);
+
+    // 22. Custom Roles & Granular Permissions
+    await query(`
+      CREATE TABLE IF NOT EXISTS custom_roles (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        name VARCHAR(80) NOT NULL,
+        slug VARCHAR(80) NOT NULL,
+        description TEXT,
+        color VARCHAR(30) NOT NULL DEFAULT 'indigo',
+        permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_by UUID,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_custom_roles_company_id ON custom_roles(company_id);`);
+    await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_roles_company_slug_unique ON custom_roles(company_id, LOWER(slug));`);
+    await query(`ALTER TABLE company_users ADD COLUMN IF NOT EXISTS custom_role_id UUID;`);
 
     // Fetch and print existing tables in database
     const tablesRes = await query(`

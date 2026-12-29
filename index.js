@@ -1,5 +1,7 @@
 import { startHourlyHealthScheduler } from './src/services/modelHealthService.js';
 import { startCronScheduler } from './src/services/cronSchedulerService.js';
+import { startSlaRuleScheduler } from './src/services/workflowRuleEngine.js';
+import { getDb } from './src/db/drizzle.js';
 import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
@@ -154,6 +156,13 @@ if (!process.env.VERCEL) {
         startCronScheduler();
       } catch (cronErr) {
         console.warn(`⚠️ Cron scheduler warning:`, cronErr.message);
+      }
+
+      // Initialize Background SLA Escalation Rule Sweep
+      try {
+        startSlaRuleScheduler(getDb());
+      } catch (slaErr) {
+        console.warn(`⚠️ SLA rule scheduler warning:`, slaErr.message);
       }
     } else {
       console.warn(`⚠️ PostgreSQL Connection: ${dbHealth.message}`);

@@ -50,6 +50,7 @@ import {
   updateUnipileAccount,
   testUnipileAccount,
   deleteUnipileAccount,
+  fetchRemoteUnipileAccounts,
 } from '../controllers/unipileAccountController.js';
 import {
   getCronJobs,
@@ -70,6 +71,21 @@ import {
   deleteReplyTemplate,
   applyEmailMacro,
 } from '../controllers/replyTemplateController.js';
+import {
+  getWorkflowRules,
+  createWorkflowRule,
+  updateWorkflowRule,
+  deleteWorkflowRule,
+  runSlaWorkflowRules,
+  testWorkflowRules,
+} from '../controllers/workflowRuleController.js';
+import {
+  getCustomRoles,
+  createCustomRole,
+  updateCustomRole,
+  deleteCustomRole,
+} from '../controllers/customRoleController.js';
+import { getCustomerCrmProfile } from '../controllers/customerCrmController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -145,6 +161,7 @@ router.get('/:companyId/unipile-accounts', requireCompanyRole('owner'), getUnipi
 router.post('/:companyId/unipile-accounts', requireCompanyRole('owner'), addUnipileAccount);
 router.put('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), updateUnipileAccount);
 router.post('/:companyId/unipile-accounts/:accountId/test', requireCompanyRole('owner'), testUnipileAccount);
+router.get('/:companyId/unipile-accounts/:accountId/remote-accounts', requireCompanyRole('owner'), fetchRemoteUnipileAccounts);
 router.delete('/:companyId/unipile-accounts/:accountId', requireCompanyRole('owner'), deleteUnipileAccount);
 
 // Owner AI Cron Jobs & Scheduler (Strictly Owner-only per company)
@@ -165,5 +182,22 @@ router.post('/:companyId/templates', requireCompanyRole('owner', 'admin'), creat
 router.put('/:companyId/templates/:templateId', requireCompanyRole('owner', 'admin'), updateReplyTemplate);
 router.delete('/:companyId/templates/:templateId', requireCompanyRole('owner', 'admin'), deleteReplyTemplate);
 router.post('/:companyId/emails/:mailId/apply-macro', requireCompanyRole('owner', 'admin', 'employee'), applyEmailMacro);
+
+// Owner Visual If-Then Workflow Automation Rules
+router.get('/:companyId/rules', requireCompanyRole('owner'), getWorkflowRules);
+router.post('/:companyId/rules', requireCompanyRole('owner'), createWorkflowRule);
+router.put('/:companyId/rules/:ruleId', requireCompanyRole('owner'), updateWorkflowRule);
+router.delete('/:companyId/rules/:ruleId', requireCompanyRole('owner'), deleteWorkflowRule);
+router.post('/:companyId/rules/run-sla', requireCompanyRole('owner'), runSlaWorkflowRules);
+router.post('/:companyId/rules/test', requireCompanyRole('owner'), testWorkflowRules);
+
+// Custom Roles & Granular Permissions (Owner manages; all members can read effective permissions)
+router.get('/:companyId/roles', requireCompanyRole('owner', 'admin', 'employee'), getCustomRoles);
+router.post('/:companyId/roles', requireCompanyRole('owner'), createCustomRole);
+router.put('/:companyId/roles/:roleId', requireCompanyRole('owner'), updateCustomRole);
+router.delete('/:companyId/roles/:roleId', requireCompanyRole('owner'), deleteCustomRole);
+
+// Customer CRM Profile & Interaction Timeline
+router.get('/:companyId/customers/profile', requireCompanyRole('owner', 'admin', 'employee'), getCustomerCrmProfile);
 
 export default router;

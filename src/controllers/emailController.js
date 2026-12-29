@@ -12,6 +12,7 @@ import { deleteCachedKeys } from '../services/redisCache.js';
 import { fetchUnipileEmailById } from '../services/unipileService.js';
 import { broadcastCompanyEvent } from '../services/realtimeInboxService.js';
 import { logActivityAudit } from '../services/auditLogService.js';
+import { evaluateAndApplyRulesForEmail } from '../services/workflowRuleEngine.js';
 
 const inFlightWebhookKeys = new Set();
 import { unipile_accounts } from '../models/unipileAccount.js';
@@ -356,9 +357,37 @@ export const handleWebhook = async (req, res) => {
 
     // Ignore non-inbound webhook events (e.g. email.folder.update, mail_sent, mail_moved)
     const eventName = String(payload.event || payload.type || '').toLowerCase().trim();
+    const providerHint = String(
+      payload.account_provider || payload.provider || payload.channel || payload.account_type || ''
+    ).toLowerCase();
+    const detectedChannel =
+      providerHint.includes('whatsapp') || eventName.includes('whatsapp')
+        ? 'whatsapp'
+        : providerHint.includes('linkedin') || eventName.includes('linkedin')
+        ? 'linkedin'
+        : 'email';
+    const externalChatId =
+      payload.chat_id ||
+      payload.payload?.chat_id ||
+      payload.payload?.message?.chat_id ||
+      payload.message?.chat_id ||
+      null;
+
     if (
       eventName &&
-      !['mail_received', 'email_received', 'email.received', 'email.new', 'mail.new', 'message.new', 'message_received', 'inbound_email'].includes(eventName)
+      ![
+        'mail_received',
+        'email_received',
+        'email.received',
+        'email.new',
+        'mail.new',
+        'message.new',
+        'message_received',
+        'new_message',
+        'whatsapp.message',
+        'linkedin.message',
+        'inbound_email',
+      ].includes(eventName)
     ) {
       return res.status(200).json({
         success: true,
@@ -608,6 +637,8 @@ export const handleWebhook = async (req, res) => {
             team_id: resolvedTeamId,
             account_id: resolvedAccountId,
             message_id: messageId ? String(messageId) : null,
+            channel: detectedChannel,
+            external_chat_id: externalChatId ? String(externalChatId) : null,
             from_email: fromEmail,
             from_name: fromName,
             to_email: toEmail,
@@ -629,6 +660,24 @@ export const handleWebhook = async (req, res) => {
           });
         }
         throw insertErr;
+      }
+
+      // Run owner's active "If-Then" workflow automation rules on incoming email
+      if (resolvedCompanyId && savedInbound) {
+        try {
+          const { updates } = await evaluateAndApplyRulesForEmail({
+            db,
+            companyId: resolvedCompanyId,
+            ownerUserId: integration.user_id,
+            mail: savedInbound,
+            triggerType: 'email_received',
+          });
+          if (updates && Object.keys(updates).length > 0) {
+            savedInbound = { ...savedInbound, ...updates };
+          }
+        } catch (ruleErr) {
+          console.warn('[WorkflowRuleEngine] Error evaluating email_received rules:', ruleErr.message);
+        }
       }
 
       // Invalidate cached thread emails if this incoming mail is a reply

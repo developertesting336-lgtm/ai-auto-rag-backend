@@ -252,3 +252,50 @@ export async function sendUnipileEmail({
   const errData = await v1Res.json().catch(() => ({}));
   return { ok: false, status: v1Res.status, errorData: errData };
 }
+
+/**
+ * Send a WhatsApp or LinkedIn direct message reply via Unipile Messaging API.
+ */
+export async function sendUnipileChatMessage({ dsn, apiKey, accountId, chatId, text }) {
+  const baseUrl = normalizeUnipileBaseUrl(dsn);
+  if (!chatId) {
+    return { ok: false, status: 400, errorData: { error: 'Missing external chat_id for messaging reply.' } };
+  }
+  const encChat = encodeURIComponent(chatId);
+  const endpoints = [
+    ...(accountId ? [`${baseUrl}/v2/${encodeURIComponent(accountId)}/chats/${encChat}/messages`] : []),
+    `${baseUrl}/api/v1/chats/${encChat}/messages`,
+  ];
+
+  let lastStatus = 500;
+  let lastErr = {};
+  for (const url of endpoints) {
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            'X-API-KEY': apiKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            text,
+            ...(accountId ? { account_id: accountId } : {}),
+          }),
+        },
+        10000
+      );
+      if (res.ok) {
+        return { ok: true, status: res.status, data: await res.json().catch(() => ({})) };
+      }
+      lastStatus = res.status;
+      lastErr = await res.json().catch(() => ({}));
+      if (res.status !== 404 && res.status !== 405) break;
+    } catch (err) {
+      lastErr = { error: err.message };
+    }
+  }
+  return { ok: false, status: lastStatus, errorData: lastErr };
+}

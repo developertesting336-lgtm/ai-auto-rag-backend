@@ -68,12 +68,6 @@ export const addUnipileAccount = async (req, res, next) => {
     if (!account_name || !account_name.trim()) {
       return res.status(400).json({ success: false, error: 'Account label / name is required.' });
     }
-    if (!unipile_dsn || !unipile_dsn.trim()) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unipile DSN URL is required (e.g. https://api1.unipile.com:13111).',
-      });
-    }
     if (!unipile_api_key || !unipile_api_key.trim()) {
       return res.status(400).json({ success: false, error: 'Unipile API Key is required.' });
     }
@@ -82,7 +76,7 @@ export const addUnipileAccount = async (req, res, next) => {
     const trimmedAccountId = typeof unipile_account_id === 'string' && unipile_account_id.trim()
       ? unipile_account_id.trim()
       : null;
-    const trimmedDsn = unipile_dsn.trim().replace(/\/+$/, '');
+    const trimmedDsn = (unipile_dsn && unipile_dsn.trim() ? unipile_dsn.trim() : 'https://api.unipile.com/v2').replace(/\/+$/, '');
     const trimmedKey = unipile_api_key.trim();
 
     if (trimmedAccountId) {
@@ -341,6 +335,101 @@ export const deleteUnipileAccount = async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  }
+};
+
+/**
+ * GET /api/companies/:companyId/unipile-accounts/:accountId/remote-accounts
+ * Fetches connected accounts (emails, WhatsApp, LinkedIn) directly from Unipile v2 Accounts API
+ * so owners don't have to copy-paste account_id manually.
+ */
+export const fetchRemoteUnipileAccounts = async (req, res, next) => {
+  try {
+    const { accountId } = req.params;
+    const db = getDb();
+
+    const [uniAcc] = await db
+      .select()
+      .from(unipile_accounts)
+      .where(and(eq(unipile_accounts.id, accountId), eq(unipile_accounts.company_id, req.company.id)))
+      .limit(1);
+
+    if (!uniAcc) {
+      return res.status(404).json({ success: false, error: 'Unipile account not found.' });
+    }
+
+    const plainKey = decryptKey(uniAcc.api_key_encrypted);
+    if (!plainKey) {
+      return res.status(400).json({ success: false, error: 'Stored Unipile API key could not be decrypted.' });
+    }
+
+    const baseUrl = normalizeUnipileBaseUrl(uniAcc.unipile_dsn);
+    let uniRes = await fetch(`${baseUrl}/v2/accounts`, {
+      headers: { 'X-API-KEY': plainKey, Accept: 'application/json' },
+    });
+    let apiVersion = 'v2';
+
+    if (uniRes.status === 404 || uniRes.status === 405) {
+      uniRes = await fetch(`${baseUrl}/api/v1/accounts`, {
+        headers: { 'X-API-KEY': plainKey, Accept: 'application/json' },
+      });
+      apiVersion = 'v1';
+    }
+
+    if (!uniRes.ok) {
+      const errText = await uniRes.text().catch(() => '');
+      return res.status(400).json({
+        success: false,
+        error: `Unipile Accounts API returned HTTP ${uniRes.status}: ${errText.slice(0, 200)}`,
+      });
+    }
+
+    const data = await uniRes.json().catch(() => ({}));
+    const rawItems = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.accounts)
+      ? data.accounts
+      : [];
+
+    const accounts = rawItems
+      .filter((item) => item && (item.id || item.account_id))
+      .map((item) => {
+        const provider = String(
+          item.provider || item.type || item.source || item.connection_params?.im?.provider || 'unknown'
+        ).toLowerCase();
+        const email =
+          item.email ||
+          item.identifier ||
+          item.connection_params?.mail?.username ||
+          item.connection_params?.mail?.email ||
+          item.connection_params?.im?.username ||
+          item.username ||
+          '';
+        const name = item.name || item.display_name || (email ? email.split('@')[0] : String(item.id || item.account_id));
+        const status = String(item.status || item.sources?.[0]?.status || 'active').toLowerCase();
+        return {
+          id: String(item.id || item.account_id),
+          name: String(name),
+          email: String(email || ''),
+          provider,
+          status,
+        };
+      });
+
+    return res.status(200).json({
+      success: true,
+      apiVersion,
+      accounts,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: `Failed to fetch accounts from Unipile: ${err.message}`,
+    });
   }
 };
 

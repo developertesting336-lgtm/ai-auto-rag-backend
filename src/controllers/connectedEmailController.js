@@ -2,11 +2,54 @@ import { getDb } from '../db/drizzle.js';
 import { connected_emails } from '../models/connectedEmail.js';
 import { unipile_accounts } from '../models/unipileAccount.js';
 import { email_campaigns } from '../models/campaign.js';
+import { teams } from '../models/team.js';
 import { encryptKey, maskApiKey } from '../utils/crypto.js';
 import { getCachedJson, setCachedJson, deleteCachedKeys } from '../services/redisCache.js';
-import { eq, and, desc, ne, sql } from 'drizzle-orm';
+import { eq, and, desc, ne, inArray, sql } from 'drizzle-orm';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+let teamIdsColEnsured = false;
+const ensureTeamIdsColumn = async (db) => {
+  if (teamIdsColEnsured) return;
+  await db.execute(
+    sql`ALTER TABLE connected_emails ADD COLUMN IF NOT EXISTS team_ids JSONB NOT NULL DEFAULT '[]'::jsonb;`
+  );
+  teamIdsColEnsured = true;
+};
+
+const normalizeConnectedEmailOut = (row) => {
+  const arr = Array.isArray(row.team_ids) && row.team_ids.length > 0
+    ? row.team_ids
+    : row.team_id
+    ? [row.team_id]
+    : [];
+  return {
+    ...row,
+    team_id: arr[0] || null,
+    team_ids: arr,
+  };
+};
+
+const resolveValidTeamIds = async (db, companyId, teamIdsInput, legacyTeamId) => {
+  const rawList = Array.isArray(teamIdsInput)
+    ? teamIdsInput
+    : legacyTeamId
+    ? [legacyTeamId]
+    : [];
+  const uniqueIds = [...new Set(rawList.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+  const found = await db
+    .select({ id: teams.id })
+    .from(teams)
+    .where(and(eq(teams.company_id, companyId), inArray(teams.id, uniqueIds)));
+  const foundSet = new Set(found.map((t) => t.id));
+  const invalid = uniqueIds.filter((id) => !foundSet.has(id));
+  if (invalid.length > 0) {
+    throw Object.assign(new Error('One or more selected teams were not found for this company.'), { status: 400 });
+  }
+  return uniqueIds;
+};
 
 const safeConnectedEmailSelect = {
   id: connected_emails.id,
@@ -14,6 +57,7 @@ const safeConnectedEmailSelect = {
   user_id: connected_emails.user_id,
   unipile_account_ref_id: connected_emails.unipile_account_ref_id,
   team_id: connected_emails.team_id,
+  team_ids: connected_emails.team_ids,
   label: connected_emails.label,
   email_address: connected_emails.email_address,
   provider: connected_emails.provider,
@@ -43,11 +87,13 @@ export const getConnectedEmails = async (req, res, next) => {
     }
 
     const db = getDb();
-    const emails = await db
+    await ensureTeamIdsColumn(db);
+    const rows = await db
       .select(safeConnectedEmailSelect)
       .from(connected_emails)
       .where(eq(connected_emails.company_id, company.id))
       .orderBy(desc(connected_emails.created_at));
+    const emails = rows.map(normalizeConnectedEmailOut);
 
     await setCachedJson(cacheKey, { connectedEmails: emails }, 3600);
 
@@ -74,6 +120,8 @@ export const addConnectedEmail = async (req, res, next) => {
       unipile_api_key = '',
       unipile_dsn = '',
       provider = 'unipile',
+      team_id = null,
+      team_ids,
     } = req.body;
 
     if (!email_address || typeof email_address !== 'string' || !EMAIL_REGEX.test(email_address.trim())) {
@@ -153,6 +201,9 @@ export const addConnectedEmail = async (req, res, next) => {
       });
     }
 
+    await ensureTeamIdsColumn(db);
+    const validTeamIds = await resolveValidTeamIds(db, company.id, team_ids, team_id);
+
     const createdBy = req.user.accountType === 'user' ? req.user.id : (req.user.user_id || null);
 
     const [created] = await db
@@ -161,6 +212,8 @@ export const addConnectedEmail = async (req, res, next) => {
         company_id: company.id,
         user_id: createdBy,
         unipile_account_ref_id: resolvedRefId,
+        team_id: validTeamIds[0] || null,
+        team_ids: validTeamIds,
         label: label && typeof label === 'string' && label.trim() ? label.trim() : normalizedEmail.split('@')[0],
         email_address: normalizedEmail,
         provider: provider || 'unipile',
@@ -172,12 +225,15 @@ export const addConnectedEmail = async (req, res, next) => {
       })
       .returning(safeConnectedEmailSelect);
 
-    await deleteCachedKeys([`dash:connected_emails:${company.id}`]);
+    await deleteCachedKeys([
+      `dash:connected_emails:${company.id}`,
+      `dash:teams:${company.id}`,
+    ]);
 
     return res.status(201).json({
       success: true,
       message: `Connected email "${created.email_address}" linked successfully.`,
-      connectedEmail: created,
+      connectedEmail: normalizeConnectedEmailOut(created),
     });
   } catch (err) {
     next(err);
@@ -191,8 +247,9 @@ export const addConnectedEmail = async (req, res, next) => {
 export const updateConnectedEmail = async (req, res, next) => {
   try {
     const { emailId } = req.params;
-    const { label, email_address, unipile_account_ref_id, unipile_account_id, status } = req.body;
+    const { label, email_address, unipile_account_ref_id, unipile_account_id, team_id, team_ids, status } = req.body;
     const db = getDb();
+    await ensureTeamIdsColumn(db);
     const company = req.company;
 
     const [existing] = await db
@@ -267,6 +324,12 @@ export const updateConnectedEmail = async (req, res, next) => {
       updates.unipile_account_id = unipile_account_id.trim();
     }
 
+    if (team_ids !== undefined || team_id !== undefined) {
+      const validTeamIds = await resolveValidTeamIds(db, company.id, team_ids, team_id);
+      updates.team_ids = validTeamIds;
+      updates.team_id = validTeamIds[0] || null;
+    }
+
     const [updated] = await db
       .update(connected_emails)
       .set(updates)
@@ -292,13 +355,14 @@ export const updateConnectedEmail = async (req, res, next) => {
 
     await deleteCachedKeys([
       `dash:connected_emails:${company.id}`,
+      `dash:teams:${company.id}`,
       ...(company.user_id ? [`dash:campaigns:${company.user_id}`] : []),
     ]);
 
     return res.status(200).json({
       success: true,
       message: `Connected email "${updated.email_address}" updated.`,
-      connectedEmail: updated,
+      connectedEmail: normalizeConnectedEmailOut(updated),
     });
   } catch (err) {
     next(err);

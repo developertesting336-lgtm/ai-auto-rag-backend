@@ -8,3 +8,5 @@ export { subscriptions, payments } from './billing.js';
 export { cron_jobs, cron_job_logs } from './cronJob.js';
 export { activity_audit_logs } from './auditLog.js';
 export { reply_templates } from './replyTemplate.js';
+export { workflow_rules } from './workflowRule.js';
+export { custom_roles } from './customRole.js';

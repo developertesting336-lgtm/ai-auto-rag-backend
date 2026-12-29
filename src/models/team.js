@@ -24,6 +24,7 @@ export const company_users = pgTable(
     email: varchar('email', { length: 255 }).notNull(),
     password_hash: varchar('password_hash', { length: 255 }).notNull(),
     role: varchar('role', { length: 50 }).default('employee').notNull(),
+    custom_role_id: uuid('custom_role_id'),
     status: varchar('status', { length: 50 }).default('active').notNull(),
     created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updated_at: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
