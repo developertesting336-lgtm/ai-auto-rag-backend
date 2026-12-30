@@ -140,13 +140,19 @@ export async function revokeAllUserSessions(db, userId) {
   await db.delete(refresh_tokens).where(eq(refresh_tokens.user_id, userId));
 }
 
-// Periodic background cleanup every 6 hours
-const refreshCleanupTimer = setInterval(() => {
-  cleanupExpiredRefreshTokens();
-}, 6 * 60 * 60 * 1000);
+// Periodic background cleanup every 6 hours (skipped in Cloudflare Workers global scope)
+const isCloudflareWorker =
+  (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers') ||
+  Boolean(process.env.CF_WORKERS);
 
-if (typeof refreshCleanupTimer.unref === 'function') {
-  refreshCleanupTimer.unref();
+if (!isCloudflareWorker && !process.env.VERCEL) {
+  const refreshCleanupTimer = setInterval(() => {
+    cleanupExpiredRefreshTokens();
+  }, 6 * 60 * 60 * 1000);
+
+  if (typeof refreshCleanupTimer.unref === 'function') {
+    refreshCleanupTimer.unref();
+  }
 }
 
 export const register = async (req, res, next) => {

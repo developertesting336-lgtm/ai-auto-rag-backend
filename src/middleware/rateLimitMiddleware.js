@@ -78,23 +78,30 @@ export function createRateLimiter({
 }
 
 // Periodically prune expired entries to prevent unbounded memory growth
-const cleanupTimer = setInterval(() => {
-  const now = Date.now();
-  for (const { store, windowMs } of stores.values()) {
-    const cutoff = now - windowMs;
-    for (const [key, timestamps] of store.entries()) {
-      const active = timestamps.filter((ts) => ts > cutoff);
-      if (active.length === 0) {
-        store.delete(key);
-      } else {
-        store.set(key, active);
+// (skipped at module top level in Cloudflare Workers, which disallows global-scope timers)
+const isCloudflareWorker =
+  (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers') ||
+  Boolean(process.env.CF_WORKERS);
+
+if (!isCloudflareWorker && !process.env.VERCEL) {
+  const cleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const { store, windowMs } of stores.values()) {
+      const cutoff = now - windowMs;
+      for (const [key, timestamps] of store.entries()) {
+        const active = timestamps.filter((ts) => ts > cutoff);
+        if (active.length === 0) {
+          store.delete(key);
+        } else {
+          store.set(key, active);
+        }
       }
     }
-  }
-}, 5 * 60 * 1000);
+  }, 5 * 60 * 1000);
 
-if (typeof cleanupTimer.unref === 'function') {
-  cleanupTimer.unref();
+  if (typeof cleanupTimer.unref === 'function') {
+    cleanupTimer.unref();
+  }
 }
 
 // Pre-configured rate limiters (20 requests per minute)
