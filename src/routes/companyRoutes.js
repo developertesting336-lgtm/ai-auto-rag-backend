@@ -86,6 +86,14 @@ import {
   deleteCustomRole,
 } from '../controllers/customRoleController.js';
 import { getCustomerCrmProfile } from '../controllers/customerCrmController.js';
+import {
+  getChatChannels,
+  createChatChannel,
+  getChatMessages,
+  sendChatMessage,
+  sendChatTyping,
+  deleteChatChannel,
+} from '../controllers/teamChatController.js';
 import { verifyToken } from '../middleware/authMiddleware.js';
 import { requireSubscription } from '../middleware/subscriptionMiddleware.js';
 import { requireCompanyRole } from '../middleware/rbacMiddleware.js';
@@ -199,5 +207,13 @@ router.delete('/:companyId/roles/:roleId', requireCompanyRole('owner'), deleteCu
 
 // Customer CRM Profile & Interaction Timeline
 router.get('/:companyId/customers/profile', requireCompanyRole('owner', 'admin', 'employee'), getCustomerCrmProfile);
+
+// Real-Time Team Chat (Channels, DMs, Messages, Typing)
+router.get('/:companyId/chat/channels', requireCompanyRole('owner', 'admin', 'employee'), getChatChannels);
+router.post('/:companyId/chat/channels', requireCompanyRole('owner', 'admin', 'employee'), createChatChannel);
+router.get('/:companyId/chat/channels/:channelId/messages', requireCompanyRole('owner', 'admin', 'employee'), getChatMessages);
+router.post('/:companyId/chat/channels/:channelId/messages', requireCompanyRole('owner', 'admin', 'employee'), sendChatMessage);
+router.post('/:companyId/chat/channels/:channelId/typing', requireCompanyRole('owner', 'admin', 'employee'), sendChatTyping);
+router.delete('/:companyId/chat/channels/:channelId', requireCompanyRole('owner', 'admin'), deleteChatChannel);
 
 export default router;

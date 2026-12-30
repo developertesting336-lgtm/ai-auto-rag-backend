@@ -691,6 +691,40 @@ export const initDb = async () => {
     await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_roles_company_slug_unique ON custom_roles(company_id, LOWER(slug));`);
     await query(`ALTER TABLE company_users ADD COLUMN IF NOT EXISTS custom_role_id UUID;`);
 
+    // 23. Real-Time Team Chat Channels & Messages
+    await query(`
+      CREATE TABLE IF NOT EXISTS team_chat_channels (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        name VARCHAR(120) NOT NULL,
+        slug VARCHAR(120) NOT NULL,
+        type VARCHAR(20) NOT NULL DEFAULT 'custom',
+        team_id UUID REFERENCES teams(id) ON DELETE CASCADE,
+        dm_user_a UUID,
+        dm_user_b UUID,
+        created_by UUID,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_chat_channels_company_id ON team_chat_channels(company_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_chat_channels_type ON team_chat_channels(company_id, type);`);
+
+    await query(`
+      CREATE TABLE IF NOT EXISTS team_chat_messages (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+        channel_id UUID NOT NULL REFERENCES team_chat_channels(id) ON DELETE CASCADE,
+        sender_id UUID NOT NULL,
+        sender_name VARCHAR(255),
+        sender_email VARCHAR(255),
+        sender_role VARCHAR(50) NOT NULL DEFAULT 'employee',
+        content TEXT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_chat_messages_channel_id ON team_chat_messages(channel_id);`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_team_chat_messages_company_created ON team_chat_messages(company_id, created_at);`);
+
     // Fetch and print existing tables in database
     const tablesRes = await query(`
       SELECT table_name 

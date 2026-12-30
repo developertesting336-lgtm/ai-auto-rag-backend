@@ -19,6 +19,18 @@ function pruneExpiredPresence(companyId) {
   }
 }
 
+export function getOnlineCompanyUsers(companyId) {
+  const clients = companyClients.get(companyId);
+  if (!clients || clients.size === 0) return [];
+  const seen = new Map();
+  for (const c of clients) {
+    if (c.userId && !seen.has(c.userId)) {
+      seen.set(c.userId, { userId: c.userId, name: c.name, email: c.email });
+    }
+  }
+  return Array.from(seen.values());
+}
+
 export function getCompanyPresenceSnapshot(companyId) {
   pruneExpiredPresence(companyId);
   const mailMap = companyPresence.get(companyId);

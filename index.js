@@ -123,10 +123,10 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start Server and verify DB connection (Skipped in Vercel Serverless environment)
+// Start Server and verify DB connection (Skipped in Vercel Serverless & Cloudflare Workers)
 let server = null;
 
-if (!process.env.VERCEL) {
+if (!process.env.VERCEL && !process.env.CF_WORKERS) {
   server = app.listen(PORT, async () => {
     console.log(`===============================================`);
     console.log(`🚀 Server running on http://localhost:${PORT}`);
